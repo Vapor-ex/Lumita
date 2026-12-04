@@ -638,13 +638,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
-fn handle(
-    app: &mut App,
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> Result<Option<LRESULT>> {
+fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result<Option<LRESULT>> {
     let done = Ok(Some(LRESULT(0)));
     match msg {
         WM_NCHITTEST => {
