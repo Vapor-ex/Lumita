@@ -1,0 +1,90 @@
+//! The floating toolbar above the filmstrip and the auto-hide rule for controls (design §5.4).
+
+use crate::gfx::{Rect, rect};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    RotateLeft,
+    RotateRight,
+    Delete,
+    Info,
+    Immersive,
+}
+
+pub const ACTIONS: [Action; 5] = [
+    Action::RotateLeft,
+    Action::RotateRight,
+    Action::Delete,
+    Action::Info,
+    Action::Immersive,
+];
+
+/// Button size and the toolbar's distance from the window bottom (DIP).
+pub const BUTTON: f32 = 40.0;
+pub const FROM_BOTTOM: f32 = 132.0;
+/// Controls fade out after this long without pointer movement.
+pub const IDLE_SECS: f32 = 2.0;
+
+/// The toolbar's pill (DIP).
+pub fn bar(width: f32, height: f32) -> Rect {
+    let w = BUTTON * ACTIONS.len() as f32 + 20.0;
+    let top = height - FROM_BOTTOM;
+    rect(
+        width / 2.0 - w / 2.0,
+        top,
+        width / 2.0 + w / 2.0,
+        top + BUTTON,
+    )
+}
+
+/// Each button's rectangle (DIP).
+pub fn buttons(width: f32, height: f32) -> [(Action, Rect); 5] {
+    let b = bar(width, height);
+    std::array::from_fn(|k| {
+        let x = b.left + 10.0 + k as f32 * BUTTON;
+        (ACTIONS[k], rect(x, b.top, x + BUTTON, b.bottom))
+    })
+}
+
+/// The button under `(x, y)`.
+pub fn hit(width: f32, height: f32, x: f32, y: f32) -> Option<Action> {
+    buttons(width, height)
+        .into_iter()
+        .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        .map(|(a, _)| a)
+}
+
+/// Whether controls should be visible: shown while the pointer moved recently or rests on a
+/// control; hidden in immersive mode until the pointer moves again.
+pub fn controls_visible(idle_secs: f32, over_control: bool, immersive: bool) -> bool {
+    !immersive && (over_control || idle_secs < IDLE_SECS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_is_centered_above_the_filmstrip() {
+        let b = bar(1000.0, 800.0);
+        assert!(((b.left + b.right) / 2.0 - 500.0).abs() < 1e-3);
+        assert!(b.bottom <= 800.0 - crate::filmstrip::FROM_BOTTOM);
+    }
+
+    #[test]
+    fn hit_each_button() {
+        for (a, r) in buttons(1000.0, 800.0) {
+            let (x, y) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+            assert_eq!(hit(1000.0, 800.0, x, y), Some(a));
+        }
+        assert_eq!(hit(1000.0, 800.0, 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn auto_hide_rule() {
+        assert!(controls_visible(0.5, false, false));
+        assert!(!controls_visible(2.5, false, false));
+        assert!(controls_visible(9.0, true, false));
+        assert!(!controls_visible(0.0, true, true));
+    }
+}
