@@ -1,0 +1,1160 @@
+//! The library (design §6, §7; 0.2 basic form, decision 35): sources, an SQLite index of every
+//! photo and video in them, 256 px thumbnails in pack files, and change detection (a quick
+//! re-check on launch and live watching while open).
+//!
+//! One background thread owns the writing connection: it scans sources, indexes what is new or
+//! changed (newest first) and writes thumbnails; the viewer reads through its own connection
+//! (WAL), so it never waits. Files are keyed by volume and NTFS file ID, so renames and moves
+//! within a volume keep their asset (and their favorite mark). Cloud files that are not on this
+//! PC are never read: their thumbnail comes from the shell.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Thumbnail size (longer side, pixels).
+pub const THUMB: u32 = 256;
+/// Index format: raise to re-index everything (new metadata, new thumbnail size).
+const INDEX_VERSION: i64 = 1;
+/// Removed files stay in the index this long (design §6.5).
+const KEEP_REMOVED: i64 = 30 * 24 * 3600;
+/// A pack file is closed and a new one started at this size.
+const PACK_LIMIT: u64 = 256 * 1024 * 1024;
+
+const PHOTO_EXT: &[&str] = &[
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "heif",
+    "hif", "avif",
+];
+const VIDEO_EXT: &[&str] = &["mp4", "mov", "m4v"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Photo = 0,
+    Video = 1,
+}
+
+/// What the library shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Collection {
+    All,
+    Videos,
+    Favorites,
+    /// The photos directly in one folder.
+    Folder(PathBuf),
+}
+
+/// One photo or video, as the grid needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    pub id: i64,
+    /// When it was taken, in local time as seconds since 1970 (see [`civil`]).
+    pub taken: i64,
+    /// Size as displayed (after orientation); 0 until indexed.
+    pub width: u32,
+    pub height: u32,
+    pub kind: Kind,
+    /// Average color (0xRRGGBB), drawn until the thumbnail arrives.
+    pub color: Option<u32>,
+    /// Where the thumbnail is: pack number, offset, length.
+    pub thumb: Option<(u32, u64, u32)>,
+}
+
+/// What a scan or the indexer reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub total: u64,
+    pub indexed: u64,
+    pub scanning: bool,
+}
+
+enum Job {
+    SetSources(Vec<PathBuf>),
+    Rescan,
+    Favorite(i64, bool),
+    Quit,
+}
+
+/// The library as the viewer uses it.
+pub struct Library {
+    dir: PathBuf,
+    read: Mutex<Connection>,
+    jobs: Sender<Job>,
+    progress: Arc<Mutex<Progress>>,
+    quit: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Release);
+        let _ = self.jobs.send(Job::Quit);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn open_db(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(Duration::from_secs(5))?;
+    c.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+         CREATE TABLE IF NOT EXISTS assets(
+             id INTEGER PRIMARY KEY,
+             source INTEGER NOT NULL,
+             path TEXT NOT NULL,
+             folder TEXT NOT NULL,
+             volume INTEGER NOT NULL,
+             file_id INTEGER NOT NULL,
+             size INTEGER NOT NULL,
+             mtime INTEGER NOT NULL,
+             kind INTEGER NOT NULL,
+             cloud INTEGER NOT NULL DEFAULT 0,
+             taken INTEGER NOT NULL,
+             width INTEGER NOT NULL DEFAULT 0,
+             height INTEGER NOT NULL DEFAULT 0,
+             duration REAL,
+             color INTEGER,
+             favorite INTEGER NOT NULL DEFAULT 0,
+             indexed INTEGER NOT NULL DEFAULT 0,
+             seen INTEGER NOT NULL DEFAULT 0,
+             removed INTEGER,
+             thumb_pack INTEGER,
+             thumb_off INTEGER,
+             thumb_len INTEGER,
+             UNIQUE(volume, file_id));
+         CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken);
+         CREATE INDEX IF NOT EXISTS assets_folder ON assets(folder);
+         CREATE INDEX IF NOT EXISTS assets_path ON assets(path);",
+    )?;
+    Ok(c)
+}
+
+impl Library {
+    /// Open (or create) the library in `dir` (normally `%LOCALAPPDATA%\Lumita`) and start the
+    /// background thread. `wake` is called when the grid should refresh (scan or index progress).
+    pub fn open(dir: &Path, wake: impl Fn() + Send + 'static) -> rusqlite::Result<Self> {
+        std::fs::create_dir_all(dir.join("thumbs"))
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let db = dir.join("library.db");
+        let write = open_db(&db)?;
+        let read = open_db(&db)?;
+        let (jobs, rx) = channel();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let quit = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (dir, progress, quit) = (dir.to_path_buf(), progress.clone(), quit.clone());
+            std::thread::Builder::new()
+                .name("lumita-index".into())
+                .spawn(move || {
+                    Indexer {
+                        db: write,
+                        dir,
+                        progress,
+                        quit,
+                        wake: Box::new(wake),
+                        codec: None,
+                        pack: None,
+                    }
+                    .run(rx)
+                })
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?
+        };
+        let lib = Self {
+            dir: dir.to_path_buf(),
+            read: Mutex::new(read),
+            jobs,
+            progress,
+            quit,
+            worker: Some(worker),
+        };
+        if !lib.sources().is_empty() {
+            let _ = lib.jobs.send(Job::Rescan);
+        }
+        Ok(lib)
+    }
+
+    /// The default location: `%LOCALAPPDATA%\Lumita`.
+    pub fn default_dir() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Lumita"))
+    }
+
+    pub fn sources(&self) -> Vec<PathBuf> {
+        let Ok(c) = self.read.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = c.prepare("SELECT path FROM sources ORDER BY id") else {
+            return Vec::new();
+        };
+        st.query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| rows.flatten().map(PathBuf::from).collect())
+            .unwrap_or_default()
+    }
+
+    /// Use these folders (first launch, settings); scanning starts at once.
+    pub fn set_sources(&self, sources: Vec<PathBuf>) {
+        let _ = self.jobs.send(Job::SetSources(sources));
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.progress.lock().map(|p| *p).unwrap_or_default()
+    }
+
+    /// The tiles of a collection, oldest first (the grid opens at the newest, at the bottom).
+    pub fn tiles(&self, collection: &Collection) -> Vec<Tile> {
+        let Ok(c) = self.read.lock() else {
+            return Vec::new();
+        };
+        let (filter, folder) = match collection {
+            Collection::All => ("", None),
+            Collection::Videos => ("AND kind = 1", None),
+            Collection::Favorites => ("AND favorite = 1", None),
+            Collection::Folder(f) => ("AND folder = ?1", Some(f.display().to_string())),
+        };
+        let sql = format!(
+            "SELECT id, taken, width, height, kind, color, thumb_pack, thumb_off, thumb_len
+             FROM assets WHERE removed IS NULL {filter} ORDER BY taken, id"
+        );
+        let Ok(mut st) = c.prepare(&sql) else {
+            return Vec::new();
+        };
+        let map = |r: &rusqlite::Row| -> rusqlite::Result<Tile> {
+            let pack: Option<i64> = r.get(6)?;
+            let thumb = match (
+                pack,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+            ) {
+                (Some(p), Some(o), Some(l)) => Some((p as u32, o as u64, l as u32)),
+                _ => None,
+            };
+            Ok(Tile {
+                id: r.get(0)?,
+                taken: r.get(1)?,
+                width: r.get::<_, i64>(2)? as u32,
+                height: r.get::<_, i64>(3)? as u32,
+                kind: if r.get::<_, i64>(4)? == 1 {
+                    Kind::Video
+                } else {
+                    Kind::Photo
+                },
+                color: r.get::<_, Option<i64>>(5)?.map(|c| c as u32),
+                thumb,
+            })
+        };
+        let rows = match &folder {
+            Some(f) => st.query_map(params![f], map),
+            None => st.query_map([], map),
+        };
+        rows.map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Folders that hold photos, with how many (for the Folders view).
+    pub fn folders(&self) -> Vec<(PathBuf, u64)> {
+        let Ok(c) = self.read.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = c.prepare(
+            "SELECT folder, COUNT(*) FROM assets WHERE removed IS NULL
+             GROUP BY folder ORDER BY folder COLLATE NOCASE",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |r| {
+            Ok((
+                PathBuf::from(r.get::<_, String>(0)?),
+                r.get::<_, i64>(1)? as u64,
+            ))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn path(&self, id: i64) -> Option<PathBuf> {
+        let c = self.read.lock().ok()?;
+        c.query_row("SELECT path FROM assets WHERE id = ?1", params![id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
+    }
+
+    /// The asset at `path`, if indexed (the viewer's photo, to favorite it).
+    pub fn find(&self, path: &Path) -> Option<i64> {
+        let c = self.read.lock().ok()?;
+        c.query_row(
+            "SELECT id FROM assets WHERE path = ?1 COLLATE NOCASE AND removed IS NULL",
+            params![path.display().to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn is_favorite(&self, id: i64) -> bool {
+        let Ok(c) = self.read.lock() else {
+            return false;
+        };
+        c.query_row(
+            "SELECT favorite FROM assets WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, i64>(0),
+        )
+        .is_ok_and(|f| f == 1)
+    }
+
+    pub fn set_favorite(&self, id: i64, on: bool) {
+        let _ = self.jobs.send(Job::Favorite(id, on));
+    }
+
+    /// The pack file a tile's thumbnail lives in.
+    pub fn pack_path(&self, pack: u32) -> PathBuf {
+        self.dir.join("thumbs").join(format!("pack-{pack}.bin"))
+    }
+
+    /// Re-check every source now.
+    pub fn rescan(&self) {
+        let _ = self.jobs.send(Job::Rescan);
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.quit.load(Ordering::Acquire)
+    }
+}
+
+/// Read a thumbnail's JPEG bytes from its pack.
+pub fn read_thumb(pack: &Path, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(pack)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Days since 1970-01-01 for a civil date (proleptic Gregorian).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// (year, month, day, hour, minute, second) for seconds from [`Tile::taken`].
+pub fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        (rem / 60 % 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+/// EXIF "YYYY:MM:DD HH:MM:SS" as seconds (local time as written).
+fn exif_secs(s: &str) -> Option<i64> {
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (h, mi, se) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || y < 1900 {
+        return None;
+    }
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
+}
+
+/// A file time as local-time seconds (what EXIF dates are), for photos without one.
+fn local_secs(t: SystemTime) -> i64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let Ok(unix) = t.duration_since(UNIX_EPOCH) else {
+        return 0;
+    };
+    let ticks = (unix.as_secs() + 11_644_473_600) * 10_000_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut st) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc).is_err()
+            || SystemTimeToTzSpecificLocalTime(None, &utc, &mut st).is_err()
+        {
+            return unix.as_secs() as i64;
+        }
+    }
+    days_from_civil(
+        i64::from(st.wYear),
+        i64::from(st.wMonth),
+        i64::from(st.wDay),
+    ) * 86_400
+        + i64::from(st.wHour) * 3600
+        + i64::from(st.wMinute) * 60
+        + i64::from(st.wSecond)
+}
+
+fn kind_of(path: &Path) -> Option<Kind> {
+    let e = path.extension()?.to_str()?.to_ascii_lowercase();
+    if VIDEO_EXT.contains(&e.as_str()) {
+        Some(Kind::Video)
+    } else if PHOTO_EXT.contains(&e.as_str()) || lumita_media::raw::EXTENSIONS.contains(&e.as_str())
+    {
+        Some(Kind::Photo)
+    } else {
+        None
+    }
+}
+
+/// Volume serial number and NTFS file ID, read without opening the file for access (so a cloud
+/// file is not recalled). Volumes without file IDs get one from the path.
+fn file_id(path: &Path) -> (i64, i64) {
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_NO_RECALL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    use windows::core::HSTRING;
+    let fallback = || {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        path.to_string_lossy().to_lowercase().hash(&mut h);
+        (0, h.finish() as i64)
+    };
+    unsafe {
+        let Ok(h) = CreateFileW(
+            &HSTRING::from(path.as_os_str()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        ) else {
+            return fallback();
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok = GetFileInformationByHandle(h, &mut info).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        if !ok || id == 0 {
+            return fallback();
+        }
+        (i64::from(info.dwVolumeSerialNumber), id as i64)
+    }
+}
+
+/// Every photo and video under `root` (hidden and system folders skipped).
+fn walk(root: &Path, out: &mut Vec<(PathBuf, std::fs::Metadata)>, quit: &AtomicBool) {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if quit.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(m) = e.metadata() else { continue };
+        let name = e.file_name();
+        let skip = name.to_string_lossy().starts_with('.')
+            || name.eq_ignore_ascii_case("$RECYCLE.BIN")
+            || m.file_attributes() & HIDDEN_OR_SYSTEM != 0;
+        if skip {
+            continue;
+        }
+        let p = e.path();
+        if m.is_dir() {
+            walk(&p, out, quit);
+        } else if kind_of(&p).is_some() {
+            out.push((p, m));
+        }
+    }
+}
+
+struct Pack {
+    n: u32,
+    file: std::fs::File,
+    len: u64,
+}
+
+struct Indexer {
+    db: Connection,
+    dir: PathBuf,
+    progress: Arc<Mutex<Progress>>,
+    quit: Arc<AtomicBool>,
+    wake: Box<dyn Fn() + Send>,
+    codec: Option<lumita_media::Codec>,
+    pack: Option<Pack>,
+}
+
+/// What indexing one file produced.
+struct Indexed {
+    taken: Option<i64>,
+    size: (u32, u32),
+    duration: Option<f64>,
+    thumb: Option<lumita_media::Image>,
+}
+
+impl Indexer {
+    fn run(mut self, rx: Receiver<Job>) {
+        let watchers = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let changed = Arc::new(AtomicBool::new(false));
+        self.start_watching(&watchers, &changed);
+        let mut dirty = false;
+        loop {
+            // Jobs first; index while idle.
+            let job = if dirty {
+                rx.try_recv().ok()
+            } else {
+                rx.recv_timeout(Duration::from_millis(1500)).ok()
+            };
+            match job {
+                Some(Job::Quit) => return,
+                Some(Job::SetSources(list)) => {
+                    let _ = self.set_sources(&list);
+                    if let Ok(mut w) = watchers.lock() {
+                        *w = list;
+                    }
+                    self.scan();
+                    dirty = true;
+                }
+                Some(Job::Rescan) => {
+                    if let Ok(mut w) = watchers.lock() {
+                        *w = self.sources();
+                    }
+                    self.purge();
+                    self.scan();
+                    dirty = true;
+                }
+                Some(Job::Favorite(id, on)) => {
+                    let _ = self.db.execute(
+                        "UPDATE assets SET favorite = ?2 WHERE id = ?1",
+                        params![id, i64::from(on)],
+                    );
+                    (self.wake)();
+                }
+                None => {
+                    if self.quit.load(Ordering::Acquire) {
+                        return;
+                    }
+                    // A source changed on disk (debounced by the timeout above).
+                    if changed.swap(false, Ordering::AcqRel) {
+                        self.scan();
+                        dirty = true;
+                    }
+                    if dirty {
+                        dirty = self.index_some(48);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sources(&self) -> Vec<PathBuf> {
+        let Ok(mut st) = self.db.prepare("SELECT path FROM sources ORDER BY id") else {
+            return Vec::new();
+        };
+        st.query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| rows.flatten().map(PathBuf::from).collect())
+            .unwrap_or_default()
+    }
+
+    fn set_sources(&mut self, list: &[PathBuf]) -> rusqlite::Result<()> {
+        let tx = self.db.transaction()?;
+        let old: Vec<(i64, String)> = {
+            let mut st = tx.prepare("SELECT id, path FROM sources")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .flatten()
+                .collect()
+        };
+        for (id, p) in &old {
+            if !list.iter().any(|l| l.display().to_string() == *p) {
+                tx.execute("DELETE FROM assets WHERE source = ?1", params![id])?;
+                tx.execute("DELETE FROM sources WHERE id = ?1", params![id])?;
+            }
+        }
+        for p in list {
+            tx.execute(
+                "INSERT OR IGNORE INTO sources(path) VALUES (?1)",
+                params![p.display().to_string()],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Watch every source for changes (a thread that flags `changed`; the indexer re-checks).
+    fn start_watching(&self, watched: &Arc<Mutex<Vec<PathBuf>>>, changed: &Arc<AtomicBool>) {
+        let (watched, changed, quit) = (watched.clone(), changed.clone(), self.quit.clone());
+        let _ = std::thread::Builder::new()
+            .name("lumita-watch".into())
+            .spawn(move || watch(&watched, &changed, &quit));
+    }
+
+    /// Bring the index in line with the disk: new, changed, renamed, moved and removed files.
+    fn scan(&mut self) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.scanning = true;
+        }
+        (self.wake)();
+        let sources: Vec<(i64, PathBuf)> = self
+            .db
+            .prepare("SELECT id, path FROM sources")
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        // Each scan marks what it saw with a new number; anything unmarked is gone. (A clock
+        // would repeat within a second: two quick scans would hide a deletion.)
+        let generation = self
+            .db
+            .query_row("SELECT COALESCE(MAX(seen), 0) + 1 FROM assets", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(1);
+        for (source, root) in sources {
+            if !root.is_dir() {
+                continue; // offline: nothing is removed (design §6.4)
+            }
+            let mut files = Vec::new();
+            walk(&root, &mut files, &self.quit);
+            if self.quit.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(e) = self.apply_scan(source, &files, generation) {
+                eprintln!("scan {}: {e}", root.display());
+            }
+            (self.wake)();
+        }
+        self.update_progress(false);
+    }
+
+    fn apply_scan(
+        &mut self,
+        source: i64,
+        files: &[(PathBuf, std::fs::Metadata)],
+        generation: i64,
+    ) -> rusqlite::Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        let tx = self.db.transaction()?;
+        {
+            // Known files by path, to skip the file ID lookup when nothing changed.
+            let mut known: HashMap<String, (i64, i64, i64, i64)> = HashMap::new();
+            {
+                let mut st = tx.prepare(
+                    "SELECT path, id, size, mtime, cloud FROM assets
+                     WHERE source = ?1 AND removed IS NULL",
+                )?;
+                for r in st.query_map(params![source], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                    ))
+                })? {
+                    let (p, v) = r?;
+                    known.insert(p.to_lowercase(), v);
+                }
+            }
+            let mut seen = tx.prepare("UPDATE assets SET seen = ?2 WHERE id = ?1")?;
+            let mut by_id = tx.prepare(
+                "SELECT id, path, size, mtime, cloud FROM assets WHERE volume = ?1 AND file_id = ?2",
+            )?;
+            let mut moved = tx.prepare(
+                "UPDATE assets SET source = ?2, path = ?3, folder = ?4, size = ?5, mtime = ?6,
+                 cloud = ?7, seen = ?8, removed = NULL,
+                 indexed = CASE WHEN ?9 THEN 0 ELSE indexed END WHERE id = ?1",
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO assets(source, path, folder, volume, file_id, size, mtime, kind,
+                 cloud, taken, seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (path, m) in files {
+                let size = m.len() as i64;
+                let modified = m.modified().unwrap_or(UNIX_EPOCH);
+                let mtime = modified
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let cloud = i64::from(lumita_media::shell::is_cloud_only(path));
+                let _ = m.file_attributes();
+                let key = path.display().to_string();
+                // Unchanged and in place: just mark it seen.
+                if let Some(&(id, s, t, c)) = known.get(&key.to_lowercase())
+                    && s == size
+                    && t == mtime
+                    && c == cloud
+                {
+                    seen.execute(params![id, generation])?;
+                    continue;
+                }
+                let (volume, fid) = file_id(path);
+                let folder = path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let existing = by_id
+                    .query_row(params![volume, fid], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .optional()?;
+                match existing {
+                    // Renamed, moved, edited, or downloaded from the cloud: same asset.
+                    Some((id, s, t, c)) => {
+                        let reindex = s != size || t != mtime || (c == 1 && cloud == 0);
+                        moved.execute(params![
+                            id, source, key, folder, size, mtime, cloud, generation, reindex
+                        ])?;
+                    }
+                    None => {
+                        let kind = kind_of(path).unwrap_or(Kind::Photo) as i64;
+                        insert.execute(params![
+                            source,
+                            key,
+                            folder,
+                            volume,
+                            fid,
+                            size,
+                            mtime,
+                            kind,
+                            cloud,
+                            local_secs(modified),
+                            generation
+                        ])?;
+                    }
+                }
+            }
+        }
+        // Not found in this scan: removed (kept 30 days).
+        tx.execute(
+            "UPDATE assets SET removed = ?3 WHERE source = ?1 AND seen <> ?2 AND removed IS NULL",
+            params![source, generation, now()],
+        )?;
+        tx.commit()
+    }
+
+    /// Purge what was removed more than 30 days ago (design §6.5).
+    fn purge(&mut self) {
+        let _ = self.db.execute(
+            "DELETE FROM assets WHERE removed IS NOT NULL AND removed < ?1",
+            params![now() - KEEP_REMOVED],
+        );
+    }
+
+    fn update_progress(&self, scanning: bool) {
+        let (total, indexed) = self
+            .db
+            .query_row(
+                "SELECT COUNT(*), SUM(indexed >= ?1) FROM assets WHERE removed IS NULL",
+                params![INDEX_VERSION],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    ))
+                },
+            )
+            .unwrap_or((0, 0));
+        if let Ok(mut p) = self.progress.lock() {
+            *p = Progress {
+                total: total as u64,
+                indexed: indexed as u64,
+                scanning,
+            };
+        }
+    }
+
+    /// Index up to `n` files (newest first). `false` when nothing is left.
+    fn index_some(&mut self, n: usize) -> bool {
+        let todo: Vec<(i64, PathBuf, i64, i64)> = self
+            .db
+            .prepare(
+                "SELECT id, path, kind, cloud FROM assets
+                 WHERE indexed < ?1 AND removed IS NULL ORDER BY taken DESC LIMIT ?2",
+            )
+            .and_then(|mut st| {
+                st.query_map(params![INDEX_VERSION, n as i64], |r| {
+                    Ok((
+                        r.get(0)?,
+                        PathBuf::from(r.get::<_, String>(1)?),
+                        r.get(2)?,
+                        r.get(3)?,
+                    ))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        if todo.is_empty() {
+            self.update_progress(false);
+            (self.wake)();
+            return false;
+        }
+        // Decoding runs on a few threads (each with its own codec); writing stays on this one.
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get() / 2)
+            .unwrap_or(2)
+            .clamp(2, 4);
+        let quit = &self.quit;
+        let chunk = todo.len().div_ceil(threads);
+        let results: Vec<(i64, Option<Indexed>)> = std::thread::scope(|sc| {
+            let handles: Vec<_> = todo
+                .chunks(chunk.max(1))
+                .map(|part| {
+                    sc.spawn(move || {
+                        let codec = lumita_media::Codec::new().ok();
+                        part.iter()
+                            .map(|(id, path, kind, cloud)| {
+                                let found = if quit.load(Ordering::Acquire) {
+                                    None
+                                } else {
+                                    index_file(codec.as_ref(), path, *kind == 1, *cloud == 1)
+                                };
+                                (*id, found)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        if self.codec.is_none() {
+            self.codec = lumita_media::Codec::new().ok();
+        }
+        for (id, found) in results {
+            if self.quit.load(Ordering::Acquire) {
+                return false;
+            }
+            let thumb = found
+                .as_ref()
+                .and_then(|f| f.thumb.as_ref())
+                .and_then(|img| self.store_thumb(img));
+            let color = found
+                .as_ref()
+                .and_then(|f| f.thumb.as_ref())
+                .map(average_color);
+            let f = found.as_ref();
+            let _ = self.db.execute(
+                "UPDATE assets SET indexed = ?2, taken = COALESCE(?3, taken), width = ?4,
+                 height = ?5, duration = ?6, color = ?7, thumb_pack = ?8, thumb_off = ?9,
+                 thumb_len = ?10 WHERE id = ?1",
+                params![
+                    id,
+                    INDEX_VERSION,
+                    f.and_then(|f| f.taken),
+                    f.map_or(0, |f| f.size.0),
+                    f.map_or(0, |f| f.size.1),
+                    f.and_then(|f| f.duration),
+                    color,
+                    thumb.map(|t| t.0),
+                    thumb.map(|t| t.1 as i64),
+                    thumb.map(|t| t.2),
+                ],
+            );
+        }
+        self.update_progress(false);
+        (self.wake)();
+        true
+    }
+
+    /// Append a thumbnail to the current pack: (pack, offset, length).
+    fn store_thumb(&mut self, img: &lumita_media::Image) -> Option<(u32, u64, u32)> {
+        use std::io::Write;
+        let jpeg = self.codec.as_ref()?.encode_jpeg(img).ok()?;
+        if self.pack.as_ref().is_none_or(|p| p.len >= PACK_LIMIT) {
+            let n = self
+                .pack
+                .as_ref()
+                .map_or_else(|| self.last_pack(), |p| p.n + 1);
+            let path = self.dir.join("thumbs").join(format!("pack-{n}.bin"));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok()?;
+            let len = file.metadata().ok()?.len();
+            self.pack = Some(Pack { n, file, len });
+        }
+        let p = self.pack.as_mut()?;
+        let at = p.len;
+        p.file.write_all(&jpeg).ok()?;
+        p.len += jpeg.len() as u64;
+        Some((p.n, at, jpeg.len() as u32))
+    }
+
+    /// The pack to continue: the newest one.
+    fn last_pack(&self) -> u32 {
+        self.db
+            .query_row("SELECT MAX(thumb_pack) FROM assets", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(0) as u32
+    }
+}
+
+/// Date, size and thumbnail for one file. Cloud files: the shell's thumbnail only (never read).
+fn index_file(
+    codec: Option<&lumita_media::Codec>,
+    path: &Path,
+    video: bool,
+    cloud: bool,
+) -> Option<Indexed> {
+    if cloud {
+        let thumb = lumita_media::shell::thumbnail(path, THUMB).ok()?;
+        return Some(Indexed {
+            taken: None,
+            size: (thumb.width, thumb.height),
+            duration: None,
+            thumb: Some(thumb),
+        });
+    }
+    let codec = codec?;
+    if video {
+        let mut v = lumita_media::video::VideoFile::open(path).ok()?;
+        let info = v.info().clone();
+        let thumb = v
+            .frame_at(0.0, false, THUMB, THUMB)
+            .ok()
+            .and_then(|(img, _)| codec.upright(&img, info.orientation).ok());
+        return Some(Indexed {
+            taken: None,
+            size: info.display_size(),
+            duration: Some(info.duration),
+            thumb,
+        });
+    }
+    let photo = codec.open(path).ok()?;
+    let taken = photo.date_taken().and_then(|d| exif_secs(&d));
+    // The embedded preview when it is big enough, else a scaled decode.
+    let img = codec
+        .embedded_preview(&photo)
+        .filter(|p| p.width.min(p.height) >= 120)
+        .map(Ok)
+        .unwrap_or_else(|| codec.decode_scaled(&photo, THUMB, THUMB))
+        .ok()
+        .and_then(|img| codec.upright(&img, photo.orientation).ok());
+    Some(Indexed {
+        taken,
+        size: photo.display_size(),
+        duration: None,
+        thumb: img,
+    })
+}
+
+/// Average color of an image (0xRRGGBB).
+fn average_color(img: &lumita_media::Image) -> i64 {
+    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for px in img.pixels.as_chunks::<4>().0.iter().step_by(7) {
+        b += u64::from(px[0]);
+        g += u64::from(px[1]);
+        r += u64::from(px[2]);
+        n += 1;
+    }
+    let n = n.max(1);
+    ((r / n) << 16 | (g / n) << 8 | (b / n)) as i64
+}
+
+/// Watch the sources for changes: set `changed` when anything under them changes.
+fn watch(watched: &Mutex<Vec<PathBuf>>, changed: &AtomicBool, quit: &AtomicBool) {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+        FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification, FindFirstChangeNotificationW,
+        FindNextChangeNotification,
+    };
+    use windows::Win32::System::Threading::WaitForMultipleObjects;
+    use windows::core::HSTRING;
+    let mut current: Vec<PathBuf> = Vec::new();
+    let mut handles: Vec<HANDLE> = Vec::new();
+    let close = |hs: &mut Vec<HANDLE>| {
+        for h in hs.drain(..) {
+            unsafe {
+                let _ = FindCloseChangeNotification(h);
+            }
+        }
+    };
+    let mut last_check = Instant::now() - Duration::from_secs(10);
+    while !quit.load(Ordering::Acquire) {
+        if last_check.elapsed() > Duration::from_secs(2) {
+            last_check = Instant::now();
+            let want = watched.lock().map(|w| w.clone()).unwrap_or_default();
+            if want != current {
+                close(&mut handles);
+                for p in &want {
+                    let h = unsafe {
+                        FindFirstChangeNotificationW(
+                            &HSTRING::from(p.as_os_str()),
+                            true,
+                            FILE_NOTIFY_CHANGE_FILE_NAME
+                                | FILE_NOTIFY_CHANGE_DIR_NAME
+                                | FILE_NOTIFY_CHANGE_SIZE
+                                | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                        )
+                    };
+                    if let Ok(h) = h {
+                        handles.push(h);
+                    }
+                }
+                current = want;
+            }
+        }
+        if handles.is_empty() {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        let r = unsafe { WaitForMultipleObjects(&handles, false, 500) };
+        if r == WAIT_TIMEOUT {
+            continue;
+        }
+        let i = (r.0 - WAIT_OBJECT_0.0) as usize;
+        if let Some(h) = handles.get(i) {
+            changed.store(true, Ordering::Release);
+            unsafe {
+                let _ = FindNextChangeNotification(*h);
+            }
+        }
+    }
+    close(&mut handles);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_round_trip() {
+        let s = exif_secs("2024:02:23 13:19:05").unwrap();
+        assert_eq!(civil(s), (2024, 2, 23, 13, 19, 5));
+        assert_eq!(civil(0), (1970, 1, 1, 0, 0, 0));
+        assert!(exif_secs("0000:00:00 00:00:00").is_none());
+        assert!(exif_secs("2024:13:01 00:00:00").is_none());
+        assert!(exif_secs("junk").is_none());
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lumita-lib-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn wait_for(lib: &Library, done: impl Fn(&Library) -> bool) {
+        let t = Instant::now();
+        while !done(lib) {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "timed out: {:?}, {} tiles, sources {:?}",
+                lib.progress(),
+                lib.tiles(&Collection::All).len(),
+                lib.sources()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn photo(codec: &lumita_media::Codec, path: &Path, shade: u8) {
+        let img = lumita_media::Image {
+            width: 64,
+            height: 48,
+            stride: 256,
+            pixels: vec![shade; 64 * 48 * 4],
+        };
+        codec.save_png(&img, path).unwrap();
+    }
+
+    #[test]
+    fn index_rename_favorite_and_remove() {
+        let root = temp("index");
+        let src = root.join("Photos");
+        std::fs::create_dir_all(src.join("Trip")).unwrap();
+        let codec = lumita_media::Codec::new().unwrap();
+        photo(&codec, &src.join("a.png"), 80);
+        photo(&codec, &src.join("Trip").join("b.png"), 200);
+        std::fs::write(src.join("notes.txt"), "not a photo").unwrap();
+
+        let lib = Library::open(&root.join("data"), || {}).unwrap();
+        lib.set_sources(vec![src.clone()]);
+        wait_for(&lib, |l| {
+            let p = l.progress();
+            p.total == 2 && p.indexed == 2
+        });
+        let tiles = lib.tiles(&Collection::All);
+        assert_eq!(tiles.len(), 2);
+        assert!(
+            tiles
+                .iter()
+                .all(|t| (t.width, t.height) == (64, 48) && t.thumb.is_some())
+        );
+        // Thumbnails come back from the pack.
+        let (pack, off, len) = tiles[0].thumb.unwrap();
+        let jpeg = read_thumb(&lib.pack_path(pack), off, len).unwrap();
+        let img = codec.decode_bytes(&jpeg).unwrap();
+        assert_eq!((img.width, img.height), (64, 48));
+        // Folders.
+        let folders = lib.folders();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(lib.tiles(&Collection::Folder(src.join("Trip"))).len(), 1);
+
+        // A favorite survives a rename (same file ID).
+        let b = lib.find(&src.join("Trip").join("b.png")).unwrap();
+        lib.set_favorite(b, true);
+        wait_for(&lib, |l| l.is_favorite(b));
+        std::fs::rename(
+            src.join("Trip").join("b.png"),
+            src.join("Trip").join("c.png"),
+        )
+        .unwrap();
+        lib.rescan();
+        wait_for(&lib, |l| l.find(&src.join("Trip").join("c.png")) == Some(b));
+        assert!(lib.is_favorite(b));
+        assert_eq!(lib.tiles(&Collection::Favorites).len(), 1);
+
+        // Deleted files leave the grid.
+        std::fs::remove_file(src.join("a.png")).unwrap();
+        lib.rescan();
+        wait_for(&lib, |l| l.tiles(&Collection::All).len() == 1);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

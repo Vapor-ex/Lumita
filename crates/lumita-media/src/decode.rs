@@ -503,6 +503,77 @@ impl Codec {
         }
     }
 
+    /// Encode as JPEG in memory at WIC's default quality (0.9): library thumbnails, fast to
+    /// decode and small.
+    pub fn encode_jpeg(&self, img: &Image) -> Result<Vec<u8>> {
+        use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
+        use windows::Win32::System::Com::{STATFLAG_NONAME, STREAM_SEEK_SET};
+        use windows::Win32::UI::Shell::SHCreateMemStream;
+        unsafe {
+            let mem = SHCreateMemStream(None).ok_or(windows::Win32::Foundation::E_OUTOFMEMORY)?;
+            let enc = self
+                .f
+                .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+            enc.Initialize(&mem, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            let mut props: Option<IPropertyBag2> = None;
+            enc.CreateNewFrame(&mut frame, &mut props)?;
+            let frame = frame.ok_or(windows::Win32::Foundation::E_FAIL)?;
+            frame.Initialize(props.as_ref())?;
+            frame.SetSize(img.width, img.height)?;
+            let src = self.f.CreateBitmapFromMemory(
+                img.width,
+                img.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                img.stride,
+                &img.pixels,
+            )?;
+            let mut pf = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut pf)?;
+            let conv = self.f.CreateFormatConverter()?;
+            conv.Initialize(
+                &src,
+                &pf,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            frame.WriteSource(&conv, std::ptr::null())?;
+            frame.Commit()?;
+            enc.Commit()?;
+            let mut stat = Default::default();
+            mem.Stat(&mut stat, STATFLAG_NONAME)?;
+            let mut out = vec![0u8; stat.cbSize as usize];
+            mem.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut read = 0u32;
+            mem.Read(
+                out.as_mut_ptr() as *mut _,
+                out.len() as u32,
+                Some(&mut read),
+            )
+            .ok()?;
+            out.truncate(read as usize);
+            Ok(out)
+        }
+    }
+
+    /// Decode JPEG (or any WIC format) bytes from memory as premultiplied BGRA, unconverted
+    /// (library thumbnails were converted when they were made).
+    pub fn decode_bytes(&self, bytes: &[u8]) -> Result<Image> {
+        unsafe {
+            let stream = self.f.CreateStream()?;
+            stream.InitializeFromMemory(bytes)?;
+            let dec = self.f.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame: IWICBitmapSource = dec.GetFrame(0)?.cast()?;
+            self.to_image(&frame)
+        }
+    }
+
     /// Turn stored pixels upright (for thumbnails and exports; the viewer rotates on the GPU).
     pub fn upright(&self, img: &Image, o: Orientation) -> Result<Image> {
         if o == Orientation::Normal {

@@ -2,6 +2,7 @@
 
 pub mod delete;
 pub mod folder;
+pub mod library;
 pub mod originals;
 pub mod register;
 pub mod settings;
