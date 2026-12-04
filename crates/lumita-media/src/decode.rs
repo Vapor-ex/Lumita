@@ -86,6 +86,11 @@ impl Photo {
         self.orientation.display_size(self.width, self.height)
     }
 
+    /// EXIF date taken, `"YYYY:MM:DD HH:MM:SS"` (sorts as text), if the file has one.
+    pub fn date_taken(&self) -> Option<String> {
+        read_date_taken(&self.frame)
+    }
+
     /// Whether the photo carries its own color profile (for example Display P3).
     pub fn has_profile(&self) -> bool {
         self.profile.is_some()
@@ -377,6 +382,32 @@ fn transform_options(o: Orientation) -> WICBitmapTransformOptions {
     }
 }
 
+/// EXIF DateTimeOriginal ("YYYY:MM:DD HH:MM:SS", camera local time), if present.
+fn read_date_taken(frame: &IWICBitmapFrameDecode) -> Option<String> {
+    use windows::Win32::System::Variant::VT_LPSTR;
+    unsafe {
+        let q = frame.GetMetadataQueryReader().ok()?;
+        for name in [
+            w!("/app1/ifd/exif/{ushort=36867}"),
+            w!("/ifd/exif/{ushort=36867}"),
+        ] {
+            let mut v = PROPVARIANT::default();
+            if q.GetMetadataByName(PCWSTR(name.0), &mut v).is_ok() {
+                let raw = &v.Anonymous.Anonymous;
+                if raw.vt == VT_LPSTR && !raw.Anonymous.pszVal.is_null() {
+                    let s = raw.Anonymous.pszVal.to_string().ok()?;
+                    let s = s.trim_end_matches('\0').trim().to_string();
+                    // Cameras without a clock write blanks or zeros.
+                    if s.len() >= 19 && !s.starts_with("0000") && !s.starts_with(' ') {
+                        return Some(s[..19].to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 fn read_orientation(frame: &IWICBitmapFrameDecode) -> Option<u16> {
     unsafe {
         let q = frame.GetMetadataQueryReader().ok()?;
@@ -639,6 +670,52 @@ pub(crate) mod tests {
             "12 MP JPEG, ms: open {open:.1}, preview {preview:.1}, 1/8 {eighth:.1}, screen (1/2 + Fant) {screen:.1}, full {full:.1}, tile {tile:.1}"
         );
         assert!(eighth < full / 3.0);
+    }
+
+    #[test]
+    fn date_taken_from_exif() {
+        use windows::Win32::System::Com::CoTaskMemAlloc;
+        use windows::Win32::System::Variant::VT_LPSTR;
+        let d = TempDir::new("date");
+        let path = d.0.join("dated.jpg");
+        let codec = Codec::new().unwrap();
+        unsafe {
+            let f = &codec.f;
+            let stream = f.CreateStream().unwrap();
+            stream
+                .InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)
+                .unwrap();
+            let enc = f
+                .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                .unwrap();
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+            let mut frame = None;
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())
+                .unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.SetSize(16, 16).unwrap();
+            let mut pf = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut pf).unwrap();
+            let text = b"2025:07:14 18:30:05\0";
+            let mem = CoTaskMemAlloc(text.len()) as *mut u8;
+            std::ptr::copy_nonoverlapping(text.as_ptr(), mem, text.len());
+            let mut v = PROPVARIANT::default();
+            (*v.Anonymous.Anonymous).vt = VT_LPSTR;
+            (*v.Anonymous.Anonymous).Anonymous.pszVal = windows::core::PSTR(mem);
+            let q = frame.GetMetadataQueryWriter().unwrap();
+            q.SetMetadataByName(w!("/app1/ifd/exif/{ushort=36867}"), &v)
+                .unwrap();
+            let (buf, stride) = bgr_buffer(16, 16);
+            frame.WritePixels(16, stride, &buf).unwrap();
+            frame.Commit().unwrap();
+            enc.Commit().unwrap();
+        }
+        let p = codec.open(&path).unwrap();
+        assert_eq!(p.date_taken().as_deref(), Some("2025:07:14 18:30:05"));
+        let plain = d.0.join("plain.png");
+        write_test_photo(&plain, 16, 16, 1, false);
+        assert_eq!(codec.open(&plain).unwrap().date_taken(), None);
     }
 
     #[test]
