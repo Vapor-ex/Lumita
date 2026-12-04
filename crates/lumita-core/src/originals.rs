@@ -18,9 +18,9 @@ pub struct Originals {
 }
 
 impl Originals {
-    /// `%LOCALAPPDATA%\Lumita\originals`.
+    /// `originals` in Lumita's data folder ([`crate::data_dir`]).
     pub fn default_dir() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Lumita\originals"))
+        crate::data_dir().map(|d| d.join("originals"))
     }
 
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
