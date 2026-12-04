@@ -1,0 +1,15 @@
+# Throwaway experiments for the "Spike: Rust + WinUI" milestone. Not shipped, not part of the main workspace.
+[workspace]
+resolver = "2"
+members = ["shell"]
+
+[workspace.dependencies]
+windows = "0.62"
+windows-core = "0.62"
+windows-numerics = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

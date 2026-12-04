@@ -21,3 +21,6 @@
 *.user
 .DS_Store
 Thumbs.db
+
+# Spike build output
+/spikes/target
