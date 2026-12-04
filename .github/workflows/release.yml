@@ -40,8 +40,9 @@ jobs:
           if (-not $run) { throw 'No successful Native libraries run on main' }
           gh run download $run -R $env:GITHUB_REPOSITORY -n native-x64-windows -D native
           gh run download $run -R $env:GITHUB_REPOSITORY -n native-licenses -D target/release/licenses
-          # HEIC: libheif with libde265 (decode), Kvazaar (encode), dav1d (AVIF). Loaded on demand.
-          foreach ($dll in 'heif', 'libde265', 'kvazaar', 'dav1d') {
+          # HEIC: libheif with libde265 (decode), Kvazaar (encode), dav1d (AVIF).
+          # Video: FFmpeg (LGPL). All loaded on demand.
+          foreach ($dll in 'heif', 'libde265', 'kvazaar', 'dav1d', 'avutil-61', 'avcodec-63', 'avformat-63', 'swscale-10', 'swresample-7') {
             Copy-Item "native/bin/$dll.dll" target/release/
           }
       - name: Inno Setup

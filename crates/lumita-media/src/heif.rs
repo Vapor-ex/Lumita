@@ -96,7 +96,8 @@ api! {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-fn candidates() -> Vec<PathBuf> {
+/// Folders searched for native DLLs (libheif, FFmpeg), in order.
+pub(crate) fn native_dirs() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(dir) = std::env::current_exe()
         .ok()
@@ -118,7 +119,7 @@ fn candidates() -> Vec<PathBuf> {
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
-        let dll = candidates()
+        let dll = native_dirs()
             .into_iter()
             .map(|d| d.join("heif.dll"))
             .find(|p| p.is_file())?;
