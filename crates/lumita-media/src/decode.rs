@@ -522,7 +522,11 @@ impl Codec {
             if let Some(bag) = &props {
                 // Thumbnails: 0.85 keeps them crisp at about a third less space than 0.9.
                 let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+                // The type must be declared (VT_R4): left empty, the encoder reads the quality
+                // as almost zero and the thumbnails come out banded.
                 let opt = windows::Win32::System::Com::StructuredStorage::PROPBAG2 {
+                    dwType: windows::Win32::System::Ole::PROPBAG2_TYPE_DATA.0 as u32,
+                    vt: windows::Win32::System::Variant::VT_R4,
                     pstrName: windows::core::PWSTR(name.as_mut_ptr()),
                     ..Default::default()
                 };
@@ -727,6 +731,47 @@ pub(crate) mod tests {
     use crate::tiles::tiles;
     use std::path::PathBuf;
     use windows::Win32::Foundation::GENERIC_WRITE;
+
+    /// Library thumbnails keep their tones: a smooth gradient survives JPEG encoding at the
+    /// thumbnail quality with thousands of colours and little error (a misread quality setting
+    /// once produced 200-colour, banded thumbnails).
+    #[test]
+    fn jpeg_thumbnails_are_not_banded() {
+        let c = Codec::new().unwrap();
+        let (w, h) = (384u32, 256u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                pixels[o] = (x * 255 / (w - 1)) as u8;
+                pixels[o + 1] = (y * 255 / (h - 1)) as u8;
+                pixels[o + 2] = ((x + y) * 255 / (w + h - 2)) as u8;
+                pixels[o + 3] = 255;
+            }
+        }
+        let img = Image {
+            width: w,
+            height: h,
+            stride: w * 4,
+            pixels,
+        };
+        let jpeg = c.encode_jpeg(&img).unwrap();
+        let back = c.decode_bytes(&jpeg).unwrap();
+        let colours: std::collections::HashSet<[u8; 3]> = back
+            .pixels
+            .chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect();
+        assert!(colours.len() > 5000, "only {} colours", colours.len());
+        let err: u64 = img
+            .pixels
+            .iter()
+            .zip(&back.pixels)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum::<u64>()
+            / img.pixels.len() as u64;
+        assert!(err <= 3, "mean error {err}");
+    }
 
     /// Expected color of the test gradient at stored pixel `(x, y)` of a `w × h` photo: red rises
     /// left to right, green top to bottom, blue constant.
