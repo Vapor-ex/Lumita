@@ -2,11 +2,13 @@
 
 pub mod color;
 pub mod decode;
+pub mod ffmpeg;
 pub mod heif;
 pub mod metadata;
 pub mod orientation;
 pub mod rotate;
 pub mod tiles;
+pub mod video;
 
 pub use decode::{Codec, Container, Image, Photo};
 pub use orientation::Orientation;
