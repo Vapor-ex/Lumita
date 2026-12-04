@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569" alt="MIT license"></a>
 </p>
 
-> **Status: 0.1, the viewer.** Double-click any photo or video and Lumita opens it. The library comes next. Open an issue with what you miss from the old Windows Photos app.
+> **Status: 0.2, the library.** Double-click any photo or video and Lumita opens it; open Lumita from Start for your whole library. Open an issue with what you miss from the old Windows Photos app.
 
 ## Install
 
@@ -28,6 +28,7 @@ What 0.1 does:
 - **Rotate losslessly** (JPEG, PNG and HEIC: only the orientation changes), **delete to the Recycle Bin** with Undo.
 - **Info panel**: when, camera, exposure, size, location, Show in folder.
 - **iCloud and OneDrive folders**: files that are not on this PC show their thumbnails without downloading.
+- **Library** (0.2): open Lumita from Start, choose your photo folders once, and browse everything by date in a calm grid; Videos, Favorites (the heart in the viewer) and your real folder tree. Photos stay where they are; Lumita only keeps an index and thumbnails.
 
 ## Why
 
@@ -45,7 +46,7 @@ Windows 11 split its Photos app: the familiar app became a single-image *Photo V
 ## Roadmap
 
 1. **Viewer** (0.1, released): borderless, instant, filmstrip, zoom, video, HEIC, set as default
-2. **Library**: folders, years / months / all photos, albums, favorites, pins, recents
+2. **Library** (0.2): your photo folders indexed in place, All photos, Videos, Favorites, Folders; then years / months, albums, pins, recents
 3. **Smart**: search ("dog", "beach"), screenshots, travel, best photo picks
 4. **People**: opt-in, on-device face grouping
 
