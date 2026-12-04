@@ -98,13 +98,14 @@ Two kinds of UI share one native window:
 | Filmstrip | **Lumita's GPU renderer** | Fast scrolling, placeholders |
 | Floating toolbar, Library button, caption buttons | **Lumita's GPU renderer** | Available before any UI framework loads |
 | Library photo grid (years, months, all, albums) | **Lumita's GPU renderer** | 100k-item scrolling; the viewer ↔ grid fly animation needs one renderer |
-| Info panel, library side panel, settings, dialogs, text input | **WinUI 3**, loaded on first use | Rich controls, text input with IME, accessibility |
+| Info panel, library side panel, first-launch card | **Lumita's GPU renderer** (decisions 33, 34) | Instant, one look, no Windows App SDK runtime to install |
+| Text input (album names, search), settings | Native Win32 edit controls and Windows dialogs; WinUI 3 only if a later feature needs richer controls | IME and accessibility come with the system controls |
 
 **The native window.** Lumita creates a plain borderless Win32 window, extends the frame into the whole client area and asks Windows for a system backdrop: Acrylic for the light-frost setting, none for clear. It draws its own minimize, maximize and close buttons on a small frosted patch, and answers Windows' hit-tests so that dragging, snapping, double-click-to-maximize and **Windows 11 snap layouts** (hover on maximize) behave like any other window. Acrylic stays active when the window loses focus, so it never flashes to a solid color.
 
 **The GPU renderer.** Direct3D 11 with Direct2D for 2D drawing, presented through DirectComposition. Each layer (backdrop tint, photo, filmstrip, controls) is its own composition visual, so animations such as fading the controls or flying a photo into the grid run on the compositor at the display's refresh rate without redrawing everything.
 
-**WinUI on demand.** The info panel and the library side panel are WinUI 3 content attached into Lumita's existing window when first opened (Windows App SDK can host WinUI content in an existing Win32 window). Their frosted backgrounds are drawn by Lumita's renderer (a blur of the layers behind), so they look the same whatever WinUI supports for in-window acrylic. The viewer never waits for WinUI.
+**No UI framework at run time.** Everything on screen is drawn by Lumita's renderer (Direct3D 11, Direct2D, DirectWrite, DirectComposition) in one Win32 window; dialogs are Windows' own (folder picker, message boxes, Settings). The spike proved WinUI 3 can be hosted from Rust (§13), and it remains an option for rich controls later, but nothing ships with it today: users never need the Windows App SDK runtime.
 
 **Learned in the spike** ([report](spike-report.md)): the window omits `WS_SYSMENU` (otherwise DWM draws its own caption buttons under Lumita's); clear mode does not extend the frame (it would be painted black); the composition target is created below child windows so WinUI panels appear on top; the first frame is shown cloaked and uncloaked once composited (no empty frame or placeholder icon); the GPU device is created on a worker thread in parallel with reading the photo; Lumita requests the minimum-power GPU so the discrete GPU is never woken. The DWM backdrop turns solid while the window is unfocused; keeping frost needs a composition-based backdrop (open item).
 
@@ -377,7 +378,7 @@ Measured on a mid-range laptop with an SSD (the test machine: Intel Core with in
 | Double-click to sharp screen-size photo (12 MP JPEG / HEIC) | ≤ 300 ms |
 | Next / previous photo (prefetched) | ≤ 16 ms (one frame) |
 | Filmstrip and grid scrolling | Steady 60 fps (120 on high-refresh displays) |
-| Viewer → library (first time in session, includes loading WinUI) | ≤ 700 ms |
+| Viewer → library (first time in session, includes opening the index) | ≤ 700 ms |
 | Library → viewer and back (fly animation) | 250–350 ms, at display refresh |
 | Catch-up after a week closed (via change journal, 50k library) | ≤ 3 s before the library is current |
 | Memory: viewer only / library open | ≤ 150 MB / ≤ 400 MB, plus the GPU budget |
@@ -387,7 +388,7 @@ Measured on a mid-range laptop with an SSD (the test machine: Intel Core with in
 
 **Language: Rust**, for the core (index, identity, decoding, caches, smart features) and the GPU renderer, using the official `windows` crate for Win32, Direct3D, Direct2D and DirectComposition.
 
-**WinUI from Rust: decided by the spike ([report](spike-report.md)).** WinUI 3 content is hosted in Lumita's own window with `DesktopWindowXamlSource` through [winui3-rs](https://github.com/Alovchin91/winui3-rs) (without its `MsixDynamicDependency` feature, so the Windows App SDK runtime is found through Windows 11's built-in dynamic dependency API and nothing loads at startup). It loads on demand in 57–169 ms and is transparent over Lumita's drawing. The C# fallback below is not needed; all WinUI code stays in one crate (`lumita-ui`) because winui3-rs is a small community project.
+**WinUI from Rust: proven by the spike ([report](spike-report.md)), not used so far** (the panels are drawn by Lumita, decisions 33 and 34). WinUI 3 content is hosted in Lumita's own window with `DesktopWindowXamlSource` through [winui3-rs](https://github.com/Alovchin91/winui3-rs) (without its `MsixDynamicDependency` feature, so the Windows App SDK runtime is found through Windows 11's built-in dynamic dependency API and nothing loads at startup). It loads on demand in 57–169 ms and is transparent over Lumita's drawing. The C# fallback below is not needed; all WinUI code stays in one crate (`lumita-ui`) because winui3-rs is a small community project.
 
 **The spike checked, from Rust** (all passed except where the [report](spike-report.md) says otherwise):
 
