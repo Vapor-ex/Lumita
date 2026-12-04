@@ -136,7 +136,7 @@ Each step cross-fades into the next (150 ms), so there is never a visible jump. 
 - **About 10 thumbnails visible**, the current one highlighted, scrolled smoothly by wheel, drag or arrow keys.
 - **Thumbnails:** from the library's cache for library photos; for any other folder, from each file's embedded preview, which is fast to read. Until a thumbnail is ready, the tile shows the photo's placeholder color ([§7.3](#73-placeholders)), so fast scrolling never shows empty boxes; only scrolling very far ahead slows loading.
 - **Prefetch:** the next and previous two photos are decoded ahead, so arrow keys feel instant. Decoded images live in a GPU memory budget (default 512 MB) and are dropped least-recently-viewed first.
-- **Videos** show their first frame with a play icon; pressing play plays them inside the viewer.
+- **Videos** show their first frame with a play icon; when a video is current, its tile unfolds into a frame strip that is also its timeline and trim control ([§5.8](#58-video-in-the-filmstrip)).
 
 ### 5.4 Controls, auto-hide and immersive mode
 
@@ -165,7 +165,7 @@ The Windows Photos basics: rotate, crop and straighten, light and color adjustme
   | JPEG, PNG, WebP | Same format, high quality (JPEG keeps its chroma subsampling) | JPEG, PNG, WebP or HEIC |
   | HEIC / HEIF | HEIC, encoded with **Kvazaar** (BSD-licensed; x265 is GPL and is avoided) | JPEG or HEIC |
   | RAW (DNG, CR3, NEF…) | Not possible: Lumita cannot write RAW files | JPEG or HEIC (the only option) |
-  | Video | Not in early versions | Trim later |
+  | Video | Trim, lossless (stream copy, keyframe cut) ([§5.8](#58-video-in-the-filmstrip)) | Trim, lossless or exact (re-encoded with the Windows encoder) |
 
 - **Lumita updates its index itself** after a save (same asset, new version), so thumbnails and the library refresh immediately rather than waiting for change detection.
 
@@ -179,6 +179,45 @@ Also: set as desktop or lock-screen background, print, share (the Windows share 
 - **Cloud folders** (iCloud Photos, OneDrive): deleting the local file also deletes it from the cloud and the user's other devices, because that is how those sync apps work. The first delete in such a folder says so once.
 - **The library follows:** the asset is marked removed straight away and purged after 30 days. Restoring the file from the Recycle Bin re-links it with its albums and favorites, through the fingerprint ([§6.3](#63-identity-assets-and-files)).
 - Removing a photo **from an album** only removes it from the album and never touches the file.
+
+### 5.8 Video in the filmstrip
+
+Videos play inside the viewer, and their controls live **in the filmstrip itself**, as in Apple Photos: there is no separate progress bar, and the frame strip is the timeline.
+
+**The frame strip.** When the current item is a video, its filmstrip tile unfolds into a strip of frames sampled across the video. The **playhead is a fixed line at the filmstrip's center**, and the strip slides under it as the video plays. Neighbouring photos stay attached at both ends of the strip, so they slide away and come back naturally:
+
+```
+Photo current (about ten thumbnails):
+  [ ][ ][ ][ ][ ][■][ ][ ][ ][ ]
+
+Video current, at its start: the strip begins at the playhead, the previous photos stay left
+  [ ][ ][ ][ ][ ]│▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+                 ▲ playhead (fixed, center)
+
+Halfway: only video frames are visible
+  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓│▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+
+Near the end: the next photos come into view on the right
+  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓│▓▓▓▓▓▓[ ][ ][ ][ ]
+```
+
+- **Strip length follows the video's length**, so how many neighbours stay visible is dynamic rather than a fixed count. One frame tile (54 DIP) stands for 2 s, with at least 4 tiles (short clips and Live Photo motion) and at most 40 tiles (2,160 DIP). A 6 s clip is a short strip with several photos still visible beside it; a 10-minute video is a long strip that fills the filmstrip and scrolls. Above 80 s the tiles stand for more time each, so a long video stays scrubbable in one drag.
+- **Scrubbing is dragging the strip** (or the mouse wheel over it): the video follows the playhead live. While dragging, the nearest keyframe is shown at once (fast); on release, the exact frame is decoded. A small time pill above the playhead shows `0:12 / 1:05` while scrubbing and playing, and fades with the other controls.
+- **Leaving the video**: dragging past either end of the strip snaps to the neighbouring photo, exactly like moving through photos; arrow keys still go to the previous or next item.
+- **Frames for the strip** are decoded by the worker in the background ([§11](#11-threads-and-scheduling)): keyframes only, at evenly spaced times, so a strip appears within a few hundred milliseconds even for long videos. Until then the tiles show the video's poster frame.
+
+**Playback.**
+- **Play/pause:** Space, a click on the video, or the toolbar button (play replaces rotate in the toolbar for videos). Opening a video by double-click starts playback; moving to a video with arrow keys shows its first frame and waits for Space.
+- **Sound:** on, with a mute toggle (M, and a speaker button in the toolbar). No volume slider: the Windows volume does that. No speed control in early versions.
+- **End:** clips up to 30 s (and Live Photo motion) loop; longer videos stop on the last frame.
+- **Controls auto-hide** with the others ([§5.4](#54-controls-auto-hide-and-immersive-mode)) while playing; moving the pointer brings back the strip.
+- **Decoding:** FFmpeg with D3D11VA hardware decoding into GPU textures, converted to the photo layer by the GPU's video processor, so playback never copies frames through the CPU. Software decoding is the fallback. Audio is decoded by FFmpeg and played through WASAPI (shared mode); the audio clock drives A/V sync. HDR video is a later phase.
+
+**Trim (length crop) in the same strip.**
+- The **Trim** button (scissors) in the toolbar switches the strip into trim mode: the whole video is fitted to the filmstrip's width (no scrolling, neighbours hidden), with a **handle at each end** in the Windows accent color and the outside parts dimmed. Dragging a handle scrubs to that point; playback loops between the handles.
+- **Done** saves, **Cancel** (or Esc) leaves without changes. As with photos ([§5.6](#56-edits)): **Save** trims in place and keeps the original for 30 days ("Revert to original"); **Save as copy** writes `IMG_1234 (trimmed).mov`.
+- **Lossless by default:** the cut is a stream copy (no re-encoding, seconds even for long videos, nothing lost), so handles snap to keyframes (usually every 0.5–2 s on phones); a tick under the handle shows the snap. **Exact trim** (a toggle in trim mode) re-encodes the video once with Windows' built-in hardware encoder (Media Foundation through FFmpeg; H.264 or HEVC, matching the source), so the LGPL build is kept and no extra encoder is bundled.
+- Metadata (date taken, location, Apple's content identifier for Live Photos) is carried into the trimmed file.
 
 ## 6. Library model
 
@@ -387,5 +426,4 @@ Measured on a mid-range laptop with an SSD (the test machine: Intel Core with in
 
 - Exact light-frost tint and opacity for light and dark mode (tune with real photos and wallpapers).
 - Keyboard map and touchpad gestures (follow Windows Photos where it had good conventions).
-- Video controls in the viewer: minimal scrubber only, or also volume and speed.
 - Whether pinch-out from the viewer should enter library mode (an Apple Photos habit).
