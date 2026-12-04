@@ -1,57 +1,67 @@
-<p align="center"><img src="assets/icon/lumita-256.png" width="128" alt="Lumita icon: a glass filmstrip"></p>
+<p align="center"><img src="assets/icon/lumita-256.png" width="112" alt="Lumita icon"></p>
 
 <h1 align="center">Lumita</h1>
 
-<p align="center">
-  <b>Calm, local photos for Windows.</b><br>
-  No cloud, no account: a borderless viewer for every double-click, and a quiet library behind it.
-</p>
+<p align="center"><b>The photos app on Windows 11 — how it should be.</b><br>
+Fast, calm and local. Your photos, and nothing in the way.</p>
 
 <p align="center">
+  <a href="https://github.com/Vapor-ex/Lumita/releases/latest"><img src="https://img.shields.io/github/v/release/Vapor-ex/Lumita?label=download&color=2b6cb0" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/Windows-11-0078d4" alt="Windows 11">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569" alt="MIT license"></a>
 </p>
 
-> **Status: 0.2, the library.** Double-click any photo or video and Lumita opens it; open Lumita from Start for your whole library. Open an issue with what you miss from the old Windows Photos app.
+<p align="center"><img src="docs/screenshots/viewer.jpg" alt="Lumita showing a photo in its frosted, borderless window with the filmstrip below" width="860"></p>
+
+Windows 11 split its Photos app in two: a bare *Photo Viewer*, and a gallery built around OneDrive. Lumita brings back one calm app for the photos on your own PC: open any photo in a blink, and browse your whole library by date.
+
+## Highlights
+
+**Opens in a blink.** Double-click a photo and it is there, sharp, in about a seventh of a second: a borderless, frosted window, the rest of the folder in a filmstrip below, and controls that fade away until you need them. Videos play right there too, with the filmstrip unfolding into a frame strip you drag to scrub.
+
+**Your whole library, calmly.** Open Lumita from Start and every photo and video in your folders is there, newest first, in a grid with nothing printed on it. Videos, Favorites and your real folder tree are one click away; a photo zooms straight out of its tile into the viewer.
+
+<p align="center"><img src="docs/screenshots/library.jpg" alt="The library: a side panel with All photos, Videos, Favorites and Folders, and a grid of photos" width="860"></p>
+
+**iPhone photos as they are.** HEIC and Display P3 colour without paid extensions, HEVC video with sound, RAW previews, and PNG, GIF, WebP, TIFF and more. iCloud and OneDrive folders work as they are: files not on this PC show their thumbnail without downloading.
+
+**Careful with your photos.** Rotate without losing quality (JPEG, PNG and HEIC: only the orientation changes), delete to the Recycle Bin with Undo, and every original you change is kept for 30 days. Info shows when, with what and where a photo was taken, with Show in folder.
+
+<p align="center"><img src="docs/screenshots/info.jpg" alt="The info panel over a photo: date, size, folder and Show in folder" width="640"></p>
 
 ## Install
 
-Download **`Lumita-0.1.0-setup-x64.exe`** from [Releases](https://github.com/Vapor-ex/Lumita/releases) and run it. It installs for your account only (no administrator rights) and never starts with Windows; at the end it opens Settings so you can choose Lumita for photos and videos. Or take the portable zip and run `Lumita.exe` from anywhere.
+Download **Lumita-…-setup-x64.exe** from the [latest release](https://github.com/Vapor-ex/Lumita/releases/latest) and run it. No administrator rights; install anywhere, even on another drive (Lumita then keeps its library data next to itself). At the end, setup opens **Settings → Default apps** so you can choose Lumita for photos and videos. A portable zip is there too.
 
-Windows 11 (64-bit) is required. The installer is not code-signed yet, so SmartScreen may warn: choose **More info → Run anyway**, or check the download first with `gh attestation verify` (see the release notes).
+Windows 11, 64-bit. The installer is not code-signed yet, so SmartScreen may ask first: choose **More info → Run anyway**. Every release is built in the open by GitHub Actions and can be checked with `gh attestation verify <file> -R Vapor-ex/Lumita`.
 
-What 0.1 does:
+## Keyboard
 
-- **Opens in a blink**: a borderless, frosted window with the photo, a filmstrip of the folder sorted by date taken, and controls that fade away.
-- **HEIC and Display P3** from iPhones without Microsoft's extensions, RAW previews, PNG, GIF, WebP, TIFF and more.
-- **Video** with GPU decoding and sound; the filmstrip unfolds into a frame strip you drag to scrub.
-- **Zoom** to full resolution with the wheel or a pinch; swipe between photos on a touchpad.
-- **Rotate losslessly** (JPEG, PNG and HEIC: only the orientation changes), **delete to the Recycle Bin** with Undo.
-- **Info panel**: when, camera, exposure, size, location, Show in folder.
-- **iCloud and OneDrive folders**: files that are not on this PC show their thumbnails without downloading.
-- **Library** (0.2): open Lumita from Start, choose your photo folders once, and browse everything by date in a calm grid; Videos, Favorites (the heart in the viewer) and your real folder tree. Photos stay where they are; Lumita only keeps an index and thumbnails.
+| Key | |
+|---|---|
+| **← →** | Previous, next |
+| **Space** · **M** | Play or pause · sound on or off |
+| **R** · **Shift+R** | Rotate right · left |
+| **Delete** · **Ctrl+Z** | Delete to the Recycle Bin · undo |
+| **Alt+Enter** | Info |
+| **L** | Library |
+| **I** · **F** | Immersive · frosted or clear window |
+| **Esc** | Close, or back to the photo from the library |
 
-## Why
+The wheel or a pinch zooms; in the library, Ctrl + wheel changes the tile size.
 
-Windows 11 split its Photos app: the familiar app became a single-image *Photo Viewer*, and the gallery moved into OneDrive. If you keep your photos on your own computer, you are left without a photo library. Lumita brings it back, the way it should feel.
+## Private by design
 
-## What it will be
+No account, no cloud, no telemetry. Your photos stay where they are: Lumita keeps a small index and thumbnails on your PC, and only changes a photo when you rotate or delete it.
 
-- **Viewer first.** Double-click any photo or video: it opens instantly in a borderless window, with a filmstrip of the rest of the folder or album. The library stays out of the way until you want it.
-- **A calm library.** Edge-to-edge photo tiles with nothing on them, floating controls on an acrylic background, and a timeline by **years** (one photo each) and **months** (a few, in varied layouts).
-- **Collections.** Pinned, Favorites, Albums, Recents, Videos, Screenshots, Live Photos, Travel, and later People, built from your photos' own information and small on-device models.
-- **The Windows Photos basics.** Folders, slideshow, rotate and crop, light and color (saved into the photo, revertible for 30 days), delete to the Recycle Bin, set as wallpaper or lock screen, print, share.
-- **Local and private.** Your photos stay where they are; Lumita indexes them in place and only changes a photo when you edit or delete it. Nothing is uploaded, ever.
-- **Windows only, on purpose.** Native WinUI, built for Windows 11, light on memory and battery.
+## What's next
 
-## Roadmap
+Lumita 0.2 is everything you need to view and browse. Next: Years and Months views, albums, search ("dog", "beach"), places and trips, and later, on-device People. Follow the [roadmap](https://github.com/users/Vapor-ex/projects/1), and [open an issue](https://github.com/Vapor-ex/Lumita/issues) with what you miss from the old Windows Photos app.
 
-1. **Viewer** (0.1, released): borderless, instant, filmstrip, zoom, video, HEIC, set as default
-2. **Library** (0.2): your photo folders indexed in place, All photos, Videos, Favorites, Folders; then years / months, albums, pins, recents
-3. **Smart**: search ("dog", "beach"), screenshots, travel, best photo picks
-4. **People**: opt-in, on-device face grouping
+## Build from source
 
-Design and plan live in [`docs/`](docs); progress is on the [Lumita roadmap](https://github.com/users/Vapor-ex/projects/1) board.
+Rust (stable) and the Visual Studio build tools; the native libraries (libheif, FFmpeg, LibRaw) come from vcpkg. See [docs/plan.md](docs/plan.md); the design is in [docs/design.md](docs/design.md).
 
 ## License
 
-[MIT](LICENSE). Lumita is not affiliated with Microsoft or Apple.
+[MIT](LICENSE). Lumita is not affiliated with Microsoft or Apple. Photos in the screenshots are from [Unsplash](https://unsplash.com), served by [Lorem Picsum](https://picsum.photos); the Santorini photo is by [Margaret Barley](https://unsplash.com/photos/Qo51KwK1dKg).
