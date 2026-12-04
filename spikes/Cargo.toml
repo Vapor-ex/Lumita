@@ -1,7 +1,7 @@
 # Throwaway experiments for the "Spike: Rust + WinUI" milestone. Not shipped, not part of the main workspace.
 [workspace]
 resolver = "2"
-members = ["shell", "usn"]
+members = ["shell", "usn", "winui"]
 
 [workspace.dependencies]
 windows = "0.62"

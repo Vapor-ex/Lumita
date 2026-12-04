@@ -94,7 +94,9 @@ impl Gfx {
     pub fn new(parts: Parts, hwnd: HWND, width: u32, height: u32, dpi: f32) -> Result<Self> {
         unsafe {
             let Parts { d3d, dxgi_factory, dc, dcomp } = parts;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            // topmost = false: our layers render beneath child windows, so on-demand WinUI panels (child
+            // windows) appear above them.
+            let target = dcomp.CreateTargetForHwnd(hwnd, false)?;
             let root = dcomp.CreateVisual()?;
             let mut g = Gfx {
                 dc,

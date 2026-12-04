@@ -27,6 +27,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-numerics",
+ "winui3",
 ]
 
 [[package]]
@@ -34,6 +35,15 @@ name = "spike-usn"
 version = "0.0.0"
 dependencies = [
  "windows",
+]
+
+[[package]]
+name = "spike-winui"
+version = "0.0.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "winui3",
 ]
 
 [[package]]
@@ -161,4 +171,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "winui3"
+version = "0.1.0"
+source = "git+https://github.com/Alovchin91/winui3-rs#7c2c39d70589287ace69ef3d92216b6a7f14baa4"
+dependencies = [
+ "windows",
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+ "windows-link",
+ "windows-numerics",
 ]

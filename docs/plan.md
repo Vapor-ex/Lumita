@@ -58,9 +58,9 @@ Rules that keep the layout honest:
 |---|---|---|
 | Rust (stable, MSVC) | 1.100+ | Pinned by `rust-toolchain.toml` |
 | Visual Studio Build Tools | 2019 or 2022 | C++ build tools for the MSVC linker |
-| Windows SDK | 10.0.19041+ | `makeappx` and `signtool` for MSIX |
+| Windows SDK | 10.0.19041+ | `signtool` for signing |
 | Windows App SDK runtime | 2.7 | `winget install Microsoft.WindowsAppRuntime.2` (needed for the WinUI panels) |
 | cargo-deny | 0.22+ | `cargo install --locked cargo-deny` |
 | vcpkg + CMake | latest | From 0.1, for the native libraries |
 
-WinUI is used from Rust through [winui3-rs](https://github.com/Alovchin91/winui3-rs) (MIT, community-maintained); the spike decides whether that holds up.
+WinUI is used from Rust through [winui3-rs](https://github.com/Alovchin91/winui3-rs) (MIT, community-maintained), **without** its `MsixDynamicDependency` feature; the [spike report](spike-report.md) confirmed it.

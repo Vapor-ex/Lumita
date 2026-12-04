@@ -8,6 +8,7 @@
 
 mod gfx;
 mod image;
+mod panel;
 mod timing;
 
 use std::time::Instant;
@@ -65,13 +66,15 @@ struct App {
     flying: bool,
     scroll: f32,
     drag: Option<(f32, f32, (f32, f32))>,
+    panel: Option<panel::Panel>,
 }
 
 fn main() -> Result<()> {
     timing::mark("main");
     let args: Vec<String> = std::env::args().collect();
     let path = args.get(1).cloned().unwrap_or_default();
-    let bench_start = args.iter().any(|a| a == "--bench-start");
+    // File associations pass only the path, so a ".bench." file name also selects the start benchmark.
+    let bench_start = args.iter().any(|a| a == "--bench-start") || path.contains(".bench.");
     let bench_scroll = args.iter().any(|a| a == "--bench-scroll");
     let no_transition = args.iter().any(|a| a == "--no-transition");
     // GPU device setup runs in parallel with reading the photo and creating the window.
@@ -133,6 +136,7 @@ fn main() -> Result<()> {
             flying: false,
             scroll: 0.0,
             drag: None,
+            panel: None,
         }));
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP,
@@ -336,6 +340,7 @@ impl App {
             }
         }
         let show_photo_tile = library && !self.flying;
+        let has_panel = self.panel.is_some();
         let g = self.gfx();
         g.begin(SCENE)?;
         if library {
@@ -351,7 +356,7 @@ impl App {
             }
             // Library side panel: a WinUI panel in the real app, a frosted placeholder here.
             g.fill_round(rect(16.0, MARGIN_TOP, 16.0 + PANEL_W, wh - 16.0), 8.0, color(0x202020, 0.55))?;
-            for k in 0..9 {
+            for k in 0..if has_panel { 0 } else { 9 } {
                 let y = MARGIN_TOP + 24.0 + k as f32 * 34.0;
                 g.fill_round(rect(36.0, y, 36.0 + 110.0 + (k % 3) as f32 * 25.0, y + 10.0), 5.0, color(0xffffff, 0.35))?;
             }
@@ -506,6 +511,31 @@ impl App {
         self.gfx().commit()?;
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_FLY, (fly_secs() * 1000.0) as u32 + 20, None);
+        }
+        // The flight runs on the compositor, so loading WinUI now does not stall it.
+        self.update_panel()?;
+        Ok(())
+    }
+
+    /// Load the WinUI side panel on first use and place it over the frosted panel area.
+    fn update_panel(&mut self) -> Result<()> {
+        if self.library && self.panel.is_none() {
+            match panel::Panel::load(self.hwnd) {
+                Ok((p, ms)) => {
+                    timing::log(&format!("winui side panel loaded in {ms:.0} ms (during the flight)"));
+                    self.panel = Some(p);
+                    self.render_scene()?;
+                    self.gfx().commit()?;
+                }
+                Err(e) => timing::log(&format!("winui side panel failed: {e}")),
+            }
+        }
+        if let Some(p) = &self.panel {
+            let g = self.gfx.as_ref().unwrap();
+            let s = g.dpi / 96.0;
+            let (_, wh) = g.size_dip();
+            let (x, y, w, h) = (16.0 * s, MARGIN_TOP * s, PANEL_W * s, (wh - 16.0 - MARGIN_TOP) * s);
+            p.place(x as i32, y as i32, w as i32, h as i32, self.library)?;
         }
         Ok(())
     }
@@ -720,6 +750,7 @@ unsafe fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if w > 0 && h > 0 {
                 app.gfx().resize(w, h, dpi)?;
                 app.render_all()?;
+                app.update_panel()?;
             }
             Ok(Some(LRESULT(0)))
         }

@@ -32,3 +32,8 @@ Decisions made while designing Lumita, newest last.
 | 21 | **Save** writes the edit into the original photo (plus "Save as copy"); **Delete** sends the photo to the Recycle Bin | One app after a double-click, like Windows Photos: no trip to Explorer to delete, no separate editor |
 | 22 | Safety nets: originals kept 30 days for "Revert to original"; Undo toast instead of a delete confirmation; confirm only where no Recycle Bin exists | Editing and deleting real files must be reversible |
 | 23 | Lossless rotation via the orientation tag; metadata preserved; atomic writes; RAW edits only as copies; HEIC encoded with Kvazaar (BSD) | Quality, safety and licensing |
+| 24 | **Go: Rust + WinUI 3 from Rust** (winui3-rs, `DesktopWindowXamlSource`, no C# fallback) | Spike: loads on demand in 57–169 ms, transparent over Lumita's drawing ([report](spike-report.md)) |
+| 25 | **Ship unpackaged** (installer with registry file associations), not MSIX | A packaged launch costs ~110 ms per double-click and breaks the 150 ms budget |
+| 26 | GPU device on a worker thread, cloaked first frame, minimum-power GPU | First pixels 122–127 ms median; no empty frame; the discrete GPU stays asleep |
+| 27 | Index keyed by NTFS file ID | The unprivileged change journal has no file names |
+| 28 | Open items: frost that stays while unfocused; Default apps onboarding without a one-click button | Found in the spike |

@@ -106,6 +106,8 @@ Two kinds of UI share one native window:
 
 **WinUI on demand.** The info panel and the library side panel are WinUI 3 content attached into Lumita's existing window when first opened (Windows App SDK can host WinUI content in an existing Win32 window). Their frosted backgrounds are drawn by Lumita's renderer (a blur of the layers behind), so they look the same whatever WinUI supports for in-window acrylic. The viewer never waits for WinUI.
 
+**Learned in the spike** ([report](spike-report.md)): the window omits `WS_SYSMENU` (otherwise DWM draws its own caption buttons under Lumita's); clear mode does not extend the frame (it would be painted black); the composition target is created below child windows so WinUI panels appear on top; the first frame is shown cloaked and uncloaked once composited (no empty frame or placeholder icon); the GPU device is created on a worker thread in parallel with reading the photo; Lumita requests the minimum-power GPU so the discrete GPU is never woken. The DWM backdrop turns solid while the window is unfocused; keeping frost needs a composition-based backdrop (open item).
+
 **Corners.** Windows 11 rounds top-level windows at 8 px. Lumita uses the same radius for the photo (8 px, scaled with display scaling), and 4 px for small elements such as filmstrip thumbnails, matching Windows' own small-element radius. Corners and shadow disappear when the photo is zoomed to fill the window edge to edge.
 
 ## 5. Viewer
@@ -212,7 +214,7 @@ Live Photos (an iPhone HEIC and its short MOV) are paired into one asset by Appl
 ### 6.4 Change detection
 
 1. **Live watching while open:** directory change notifications on each source. If the notification buffer overflows (for example during a huge copy), that folder falls back to step 3.
-2. **The NTFS change journal for everything that happened while Lumita was closed.** Each NTFS volume keeps a journal of file changes, which normal apps can read without administrator rights (filtered to files they may access). Lumita stores its position per volume and, on start, replays exactly the creates, renames and deletes since then: seconds of catch-up instead of a rescan. If the journal was reset or has wrapped past Lumita's position, it falls back to step 3. *(Unprivileged access to be confirmed in the spike.)*
+2. **The NTFS change journal for everything that happened while Lumita was closed.** Each NTFS volume keeps a journal of file changes, which normal apps can read without administrator rights (confirmed in the spike, through a handle to the volume's root folder). Unprivileged records carry the file ID, parent folder ID and the kind of change, **but not the file name**, so the index is keyed by NTFS file ID: records are matched by ID, and new files' paths are resolved by ID. Lumita stores its position per volume and, on start, replays the changes since then: seconds of catch-up instead of a rescan. If the journal was reset or has wrapped past Lumita's position, it falls back to step 3.
 3. **Reconciliation scan:** walk the source, compare file ID, size and modified time with the database, then match "new" against "missing" files by fingerprint to detect moves. Used for FAT/exFAT drives (SD cards, many USB sticks), network shares and as the safety net.
 
 **Cloud placeholders.** In iCloud Photos and OneDrive folders, files can be placeholders that download when opened. Lumita detects them (the file's recall-on-access attributes) and never reads their contents. It shows the thumbnail the cloud provider gives Windows (from the system thumbnail cache only, without triggering a download) and indexes a photo fully once it is available locally. Opening a placeholder in the viewer downloads just that file, as any app would.
@@ -346,9 +348,9 @@ Measured on a mid-range laptop with an SSD (the test machine: Intel Core with in
 
 **Language: Rust**, for the core (index, identity, decoding, caches, smart features) and the GPU renderer, using the official `windows` crate for Win32, Direct3D, Direct2D and DirectComposition.
 
-**WinUI from Rust is the open question.** Microsoft's main Rust crate dropped its WinUI bindings; an experimental official effort (Windows Reactor) does not expose them yet; community bindings (`winui3-rs`, recently updated for current Windows App SDK versions) exist but have broken before. Lumita needs WinUI only for the info panel, the library side panel, settings and text input, so the risk is contained.
+**WinUI from Rust: decided by the spike ([report](spike-report.md)).** WinUI 3 content is hosted in Lumita's own window with `DesktopWindowXamlSource` through [winui3-rs](https://github.com/Alovchin91/winui3-rs) (without its `MsixDynamicDependency` feature, so the Windows App SDK runtime is found through Windows 11's built-in dynamic dependency API and nothing loads at startup). It loads on demand in 57–169 ms and is transparent over Lumita's drawing. The C# fallback below is not needed; all WinUI code stays in one crate (`lumita-ui`) because winui3-rs is a small community project.
 
-**The spike (2–3 days) must show, from Rust:**
+**The spike checked, from Rust** (all passed except where the [report](spike-report.md) says otherwise):
 
 1. A borderless window with a light-frost and a clear backdrop, Lumita's own caption buttons, dragging, snapping and **snap layouts on hover**.
 2. A photo drawn with 8 px rounded corners and a drop shadow, zoom and pan, fading controls.
@@ -362,8 +364,9 @@ Measured on a mid-range laptop with an SSD (the test machine: Intel Core with in
 
 ## 14. Packaging and distribution
 
-- **MSIX package** with file-type registrations (photos and videos) and a Start menu entry. Once installed, Lumita appears in Settings → Default apps, where one **Set default** click makes it the viewer for every type it registered. Lumita never changes defaults itself (Windows blocks that, rightly), but offers a button that opens that Settings page.
-- **Distribution:** GitHub releases with checksums and build attestations, **winget**, and the **Microsoft Store**, which is free for individual developers and signs the package (no SmartScreen warnings).
+- **Unpackaged installer, not MSIX.** The spike measured ~110 ms extra on every double-click for a packaged (MSIX) launch, which breaks the 150 ms budget ([report §9](spike-report.md#9-packaging-and-set-default)). The installer registers Lumita's file types (photos and videos) and a `RegisteredApplications` capabilities entry in the user's registry, plus a Start menu entry. That is enough for Lumita to appear in Settings → Default apps.
+- **Default apps onboarding.** Windows offers no one-click "Set default" for a photo app: each type is changed separately on Settings → Apps → Default apps → *Lumita*. Lumita never changes defaults itself (Windows blocks that, rightly); it opens that page (`ms-settings:defaultapps?registeredAUMID=…`) and guides the user through the common types. Open item: the exact onboarding flow.
+- **Distribution:** GitHub releases with checksums and build attestations, **winget**, and the **Microsoft Store**, which is free for individual developers and accepts unpackaged (EXE/MSI) installers.
 - **Size target:** under 60 MB installed without models; models download on first use of search or People.
 
 ## 15. Privacy and security

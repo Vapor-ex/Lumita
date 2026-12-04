@@ -17,3 +17,19 @@ target\release\spike-shell.exe <photo.jpg> --bench-scroll  fly into the library,
 Keys: **F** frost / clear · **I** immersive · **L** library (fly) · **B** scroll benchmark (in the library) · mouse wheel zoom, drag to pan · **Esc** quit.
 
 Timings and benchmark results are appended to `%TEMP%\lumita-spike\log.txt`.
+
+## usn (#8)
+
+Reads the NTFS change journal as a normal user and checks NTFS file ID stability. It creates, renames, moves, edits and deletes files in temporary folders on C: and E:, then replays the journal. Set `ALL=1` to print every record.
+
+```
+target\release\spike-usn.exe
+```
+
+## winui (#6)
+
+A plain Win32 window that loads WinUI 3 on demand (press **W**, or `--auto <ms>`) and shows a panel with a text box over a striped background. The shell spike also loads a WinUI library side panel when entering the library (**L**).
+
+```
+target\release\spike-winui.exe [--auto <ms>] [--exit-after <ms>]
+```
