@@ -24,6 +24,9 @@ dependencies = [
 [[package]]
 name = "lumita-render"
 version = "0.1.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "lumita-ui"

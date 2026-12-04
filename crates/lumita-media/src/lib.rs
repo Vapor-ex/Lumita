@@ -1,5 +1,6 @@
 //! Decoding, color, thumbnails and metadata. No UI (docs/plan.md).
 
+pub mod color;
 pub mod decode;
 pub mod orientation;
 pub mod tiles;
