@@ -2418,14 +2418,17 @@ impl App {
         out
     }
 
-    /// Whether `(x, y)` is on a button, the filmstrip or the toast (clicks, not photo drags).
+    /// Whether `(x, y)` is on a button (Library, toolbar, previous/next), the info panel, the
+    /// filmstrip or the toast: clicks there are clicks, not drags of a zoomed photo.
     fn over_control(&self, x: f32, y: f32) -> bool {
         let Some((ww, wh)) = self.gfx.as_ref().map(|g| g.size_dip()) else {
             return false;
         };
         let inside = |r: gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        self.panel_layout()
-            .is_some_and(|l| crate::info::inside(&l.panel, x, y))
+        inside(library_button())
+            || self
+                .panel_layout()
+                .is_some_and(|l| crate::info::inside(&l.panel, x, y))
             || toolbar::hit(ww, wh, self.showing_video(), x, y).is_some()
             || toolbar::nav_hit(ww, wh, x, y).is_some()
             || self.filmstrip_band().is_some_and(inside)
