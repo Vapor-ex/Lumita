@@ -162,6 +162,8 @@ pub struct App {
         std::time::Instant,
         Option<String>,
     )>,
+    /// The filmstrip and position before the last delete, put back as they were by Undo.
+    undo_strip: Option<(Vec<PathBuf>, usize)>,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -275,6 +277,7 @@ impl App {
                 controls_shown: true,
                 immersive: false,
                 undo: None,
+                undo_strip: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
             });
@@ -1014,9 +1017,12 @@ impl App {
         if result.deleted.is_empty() {
             return Ok(()); // declined or failed: nothing changed
         }
+        self.undo_strip = Some((self.files.clone(), self.index));
         for p in &paths {
             self.sharp_cache.remove(p);
             self.thumbs.remove(p);
+            // So the thumbnail is asked for again if Undo brings the photo back.
+            self.thumbs_requested.remove(p);
         }
         self.files.retain(|f| !paths.contains(f));
         self.undo = Some((result.deleted, std::time::Instant::now(), cloud));
@@ -1038,13 +1044,21 @@ impl App {
         let Some(first) = deleted.first().map(|d| d.original.clone()) else {
             return Ok(());
         };
-        if let Ok((files, i)) = lumita_core::folder::listing(&first) {
-            self.files = files;
-            self.index = i;
+        // The filmstrip as it was, in the same order, at the same place.
+        match self.undo_strip.take() {
+            Some((files, index)) if files.get(index) == Some(&first) => {
+                self.files = files;
+                self.index = index;
+            }
+            _ => {
+                if let Ok((files, i)) = lumita_core::folder::listing(&first) {
+                    self.files = files;
+                    self.index = i;
+                }
+                self.sort_by_date();
+            }
         }
-        self.open(&first)?;
-        self.sort_by_date();
-        Ok(())
+        self.open(&first)
     }
 
     /// Read every file's date taken in the background and re-order the filmstrip by it (then by
