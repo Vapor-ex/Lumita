@@ -2,6 +2,7 @@
 
 pub mod color;
 pub mod decode;
+pub mod metadata;
 pub mod orientation;
 pub mod rotate;
 pub mod tiles;
