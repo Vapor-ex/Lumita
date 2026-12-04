@@ -14,6 +14,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::VT_UI2;
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, w};
 
+use crate::color;
 use crate::orientation::Orientation;
 use crate::tiles::Rect;
 
@@ -75,12 +76,19 @@ pub struct Photo {
     pub height: u32,
     pub orientation: Orientation,
     pub container: Container,
+    /// Embedded ICC profile; `None` means sRGB.
+    profile: Option<IWICColorContext>,
 }
 
 impl Photo {
     /// Size as displayed (after orientation).
     pub fn display_size(&self) -> (u32, u32) {
         self.orientation.display_size(self.width, self.height)
+    }
+
+    /// Whether the photo carries its own color profile (for example Display P3).
+    pub fn has_profile(&self) -> bool {
+        self.profile.is_some()
     }
 }
 
@@ -96,6 +104,8 @@ pub fn jpeg_reduction(w: u32, h: u32, tw: u32, th: u32) -> u32 {
 /// The WIC factory for one thread.
 pub struct Codec {
     f: IWICImagingFactory2,
+    /// The display's profile; `None` means sRGB.
+    display: Option<IWICColorContext>,
 }
 
 impl Codec {
@@ -105,8 +115,21 @@ impl Codec {
             // S_FALSE or RPC_E_CHANGED_MODE: COM is already usable on this thread.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let f = CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Self { f })
+            Ok(Self { f, display: None })
         }
+    }
+
+    /// Convert to the display profile in this ICC file from now on (`None`: the display is
+    /// sRGB). Call again when the window moves to another monitor.
+    pub fn set_display_profile(&mut self, icc_file: Option<&Path>) -> Result<()> {
+        self.display = icc_file.map(|p| color::from_file(&self.f, p)).transpose()?;
+        Ok(())
+    }
+
+    /// Like [`Codec::set_display_profile`], from ICC bytes.
+    pub fn set_display_profile_bytes(&mut self, icc: Option<&[u8]>) -> Result<()> {
+        self.display = icc.map(|b| color::from_bytes(&self.f, b)).transpose()?;
+        Ok(())
     }
 
     /// Read the header: size, orientation, format. Fast; no pixels are decoded.
@@ -123,12 +146,14 @@ impl Codec {
             let (mut w, mut h) = (0, 0);
             frame.GetSize(&mut w, &mut h)?;
             let orientation = Orientation::from_exif(read_orientation(&frame).unwrap_or(1));
+            let profile = color::embedded_profile(&self.f, &frame);
             Ok(Photo {
                 frame,
                 width: w,
                 height: h,
                 orientation,
                 container,
+                profile,
             })
         }
     }
@@ -138,7 +163,7 @@ impl Codec {
     pub fn embedded_preview(&self, p: &Photo) -> Option<Image> {
         unsafe {
             let t = p.frame.GetThumbnail().ok()?;
-            self.to_image(&t).ok()
+            self.finish(&t, Some(p)).ok()
         }
     }
 
@@ -188,7 +213,7 @@ impl Codec {
                 s.Initialize(&src, tw, th, WICBitmapInterpolationModeFant)?;
                 src = s.cast()?;
             }
-            self.to_image(&src)
+            self.finish(&src, Some(p))
         }
     }
 
@@ -205,7 +230,7 @@ impl Codec {
                 s.Initialize(&src, tw, th, WICBitmapInterpolationModeFant)?;
                 src = s.cast()?;
             }
-            self.to_image(&src)
+            self.finish(&src, Some(p))
         }
     }
 
@@ -254,7 +279,7 @@ impl Codec {
                 Height: r.h as i32,
             };
             c.Initialize(&p.frame, &rect)?;
-            self.to_image(&c.cast()?)
+            self.finish(&c.cast()?, Some(p))
         }
     }
 
@@ -273,7 +298,37 @@ impl Codec {
             )?;
             let r = self.f.CreateBitmapFlipRotator()?;
             r.Initialize(&src, transform_options(o))?;
-            self.to_image(&r.cast()?)
+            self.finish(&r.cast()?, None)
+        }
+    }
+
+    /// Color-convert pixels of photo `p` (if needed) and copy them out as premultiplied BGRA.
+    fn finish(&self, src: &IWICBitmapSource, p: Option<&Photo>) -> Result<Image> {
+        let source_profile = p.and_then(|p| p.profile.as_ref());
+        if source_profile.is_none() && self.display.is_none() {
+            return self.to_image(src); // sRGB on sRGB: nothing to convert
+        }
+        unsafe {
+            let from = match source_profile {
+                Some(c) => c.clone(),
+                None => color::srgb(&self.f)?,
+            };
+            let to = match &self.display {
+                Some(c) => c.clone(),
+                None => color::srgb(&self.f)?,
+            };
+            let bgra = self.f.CreateFormatConverter()?;
+            bgra.Initialize(
+                src,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let t = self.f.CreateColorTransformer()?;
+            t.Initialize(&bgra, &from, &to, &GUID_WICPixelFormat32bppBGRA)?;
+            self.to_image(&t.cast()?)
         }
     }
 
