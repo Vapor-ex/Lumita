@@ -29,7 +29,7 @@ Lumita/
 │   ├── lumita-core/     library model: database, identity, change detection, scheduling (no UI)
 │   ├── lumita-media/    decoding, color, thumbnails, metadata (WIC, libheif, LibRaw, FFmpeg)
 │   ├── lumita-render/   window shell, Direct3D/Direct2D/DirectComposition, viewer and grid drawing
-│   ├── lumita-ui/       WinUI panels (info, library side panel, settings)
+│   ├── lumita-ui/       reserved for WinUI, should a later feature need it (unused: panels are drawn, decisions 33-34)
 │   └── lumita-smart/    on-device models (0.3)
 ├── spikes/              throwaway experiments for the spike milestone
 ├── packaging/           MSIX manifest and assets
@@ -40,7 +40,7 @@ Lumita/
 Rules that keep the layout honest:
 
 - `lumita-core` and `lumita-media` know nothing about windows or WinUI, so they can be tested headless.
-- **Only `lumita-ui` touches WinUI.** If the spike chooses the C# fallback, this one crate is replaced and nothing else changes.
+- **Only `lumita-ui` would touch WinUI**, if it is ever used; today nothing does, and users need no Windows App SDK runtime.
 - The render thread never waits on disk or the database ([design §11](design.md#11-threads-and-scheduling)).
 
 ## Working rules
@@ -59,7 +59,7 @@ Rules that keep the layout honest:
 | Rust (stable, MSVC) | 1.100+ | Pinned by `rust-toolchain.toml` |
 | Visual Studio Build Tools | 2019 or 2022 | C++ build tools for the MSVC linker |
 | Windows SDK | 10.0.22621+ for native builds | `signtool` for signing; FFmpeg 9 needs the C11 headers (`stdalign.h`, `stdbit.h`) of newer SDKs. Not needed if you use CI's prebuilt libraries |
-| Windows App SDK runtime | 2.7 | `winget install Microsoft.WindowsAppRuntime.2` (needed for the WinUI panels) |
+| Windows App SDK runtime | 2.7 | Only for the spike's WinUI experiments (`spikes/`); Lumita itself does not use it |
 | cargo-deny | 0.22+ | `cargo install --locked cargo-deny` |
 | vcpkg | at the `builtin-baseline` in `vcpkg.json` | For the native libraries; brings its own CMake and Ninja |
 
