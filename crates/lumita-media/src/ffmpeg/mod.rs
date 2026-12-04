@@ -85,6 +85,7 @@ api! {
     1 av_packet_alloc: fn() -> *mut AVPacket;
     1 av_packet_free: fn(*mut *mut AVPacket);
     1 av_packet_unref: fn(*mut AVPacket);
+    1 av_packet_clone: fn(*const AVPacket) -> *mut AVPacket;
     1 av_packet_rescale_ts: fn(*mut AVPacket, AVRational, AVRational);
     1 av_packet_side_data_get: fn(*const AVPacketSideData, c_int, AVPacketSideDataType) -> *const AVPacketSideData;
     2 avformat_open_input: fn(*mut *mut AVFormatContext, *const c_char, P, P) -> c_int;
