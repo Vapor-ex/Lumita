@@ -1,0 +1,415 @@
+//! HEIC / HEIF through the bundled libheif with libde265 (design §9, #18), so iPhone photos open
+//! without Microsoft's paid HEVC extension.
+//!
+//! `heif.dll` is loaded at run time, the first time a HEIC is opened: JPEG cold starts never pay
+//! for it, and Lumita still runs (without HEIC) if the DLL is missing. It is looked for next to
+//! `Lumita.exe`, then in `LUMITA_NATIVE_BIN`, then (development builds) in the repository's
+//! `vcpkg_installed\x64-windows\bin`.
+
+use std::ffi::{c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LoadLibraryExW,
+};
+use windows::core::{HSTRING, PCSTR};
+
+use crate::Image;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeifError {
+    code: c_int,
+    subcode: c_int,
+    message: *const c_char,
+}
+
+impl HeifError {
+    fn ok(self) -> Result<(), String> {
+        if self.code == 0 {
+            Ok(())
+        } else if self.message.is_null() {
+            Err(format!("libheif error {}", self.code))
+        } else {
+            Err(unsafe { std::ffi::CStr::from_ptr(self.message) }
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+}
+
+type Ptr = *mut c_void;
+const COLORSPACE_RGB: c_int = 1;
+const CHROMA_RGB: c_int = 10;
+const CHROMA_RGBA: c_int = 11;
+const CHANNEL_INTERLEAVED: c_int = 10;
+const COMPRESSION_HEVC: c_int = 1;
+
+macro_rules! api {
+    ($($name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+        #[allow(non_snake_case)]
+        struct Api { $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)* }
+        impl Api {
+            unsafe fn load(h: HMODULE) -> Option<Self> {
+                Some(Self { $($name: unsafe {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
+                        GetProcAddress(h, PCSTR(concat!(stringify!($name), "\0").as_ptr()))?,
+                    )
+                },)* })
+            }
+        }
+    };
+}
+
+api! {
+    heif_init: fn(Ptr) -> HeifError;
+    heif_context_alloc: fn() -> Ptr;
+    heif_context_free: fn(Ptr);
+    heif_context_read_from_memory_without_copy: fn(Ptr, *const u8, usize, Ptr) -> HeifError;
+    heif_context_get_primary_image_handle: fn(Ptr, *mut Ptr) -> HeifError;
+    heif_image_handle_release: fn(Ptr);
+    heif_image_handle_get_width: fn(Ptr) -> c_int;
+    heif_image_handle_get_height: fn(Ptr) -> c_int;
+    heif_image_handle_get_number_of_thumbnails: fn(Ptr) -> c_int;
+    heif_image_handle_get_list_of_thumbnail_IDs: fn(Ptr, *mut u32, c_int) -> c_int;
+    heif_image_handle_get_thumbnail: fn(Ptr, u32, *mut Ptr) -> HeifError;
+    heif_image_handle_get_raw_color_profile_size: fn(Ptr) -> usize;
+    heif_image_handle_get_raw_color_profile: fn(Ptr, *mut c_void) -> HeifError;
+    heif_decode_image: fn(Ptr, *mut Ptr, c_int, c_int, Ptr) -> HeifError;
+    heif_image_get_plane_readonly2: fn(Ptr, c_int, *mut usize) -> *const u8;
+    heif_image_get_plane2: fn(Ptr, c_int, *mut usize) -> *mut u8;
+    heif_image_release: fn(Ptr);
+    heif_image_get_primary_width: fn(Ptr) -> c_int;
+    heif_image_get_primary_height: fn(Ptr) -> c_int;
+    heif_image_create: fn(c_int, c_int, c_int, c_int, *mut Ptr) -> HeifError;
+    heif_image_add_plane: fn(Ptr, c_int, c_int, c_int, c_int) -> HeifError;
+    heif_context_get_encoder_for_format: fn(Ptr, c_int, *mut Ptr) -> HeifError;
+    heif_encoder_release: fn(Ptr);
+    heif_context_encode_image: fn(Ptr, Ptr, Ptr, Ptr, *mut Ptr) -> HeifError;
+    heif_context_write_to_file: fn(Ptr, *const c_char) -> HeifError;
+}
+
+// SAFETY: plain function pointers into a DLL that stays loaded for the process's lifetime.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+fn candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        out.push(dir);
+    }
+    if let Some(dir) = std::env::var_os("LUMITA_NATIVE_BIN") {
+        out.push(PathBuf::from(dir));
+    }
+    if cfg!(debug_assertions) {
+        out.push(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(r"..\..\vcpkg_installed\x64-windows\bin"),
+        );
+    }
+    out
+}
+
+fn api() -> Option<&'static Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| {
+        let dll = candidates()
+            .into_iter()
+            .map(|d| d.join("heif.dll"))
+            .find(|p| p.is_file())?;
+        unsafe {
+            // Load its dependencies (libde265, Kvazaar, dav1d) from the same folder.
+            let h = LoadLibraryExW(
+                &HSTRING::from(dll.as_os_str()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+            .ok()?;
+            let api = Api::load(h)?;
+            (api.heif_init)(std::ptr::null_mut()).ok().ok()?;
+            Some(api)
+        }
+    })
+    .as_ref()
+}
+
+/// Whether HEIC support is available (the DLL was found and loaded).
+pub fn available() -> bool {
+    api().is_some()
+}
+
+/// An opened HEIC/HEIF file: the primary image's handle, nothing decoded yet.
+pub struct HeifFile {
+    api: &'static Api,
+    ctx: Ptr,
+    handle: Ptr,
+    /// The file's bytes; libheif reads from them without copying.
+    _data: Vec<u8>,
+}
+
+// SAFETY: a libheif context is used by one thread at a time (the decoder that owns it).
+unsafe impl Send for HeifFile {}
+
+impl Drop for HeifFile {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.heif_image_handle_release)(self.handle);
+            (self.api.heif_context_free)(self.ctx);
+        }
+    }
+}
+
+/// libheif's RGBA → premultiplied BGRA (HEIC photos are opaque, so alpha is usually 255).
+fn to_bgra(api: &Api, img: Ptr) -> Option<Image> {
+    unsafe {
+        let mut stride = 0usize;
+        let plane = (api.heif_image_get_plane_readonly2)(img, CHANNEL_INTERLEAVED, &mut stride);
+        if plane.is_null() {
+            return None;
+        }
+        // The plane belongs to `img`; its size comes from the image, not the handle.
+        let (w, h) = image_size(api, img)?;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let row = std::slice::from_raw_parts(plane.add(y * stride), w as usize * 4);
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                let a = u32::from(px[3]);
+                let pre = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
+                let o = (y * w as usize + x) * 4;
+                pixels[o..o + 4].copy_from_slice(&[pre(px[2]), pre(px[1]), pre(px[0]), px[3]]);
+            }
+        }
+        Some(Image {
+            width: w,
+            height: h,
+            stride: w * 4,
+            pixels,
+        })
+    }
+}
+
+fn image_size(api: &Api, img: Ptr) -> Option<(u32, u32)> {
+    let (w, h) = unsafe {
+        (
+            (api.heif_image_get_primary_width)(img),
+            (api.heif_image_get_primary_height)(img),
+        )
+    };
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
+impl HeifFile {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let api = api().ok_or("HEIC support (heif.dll) is not installed")?;
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        unsafe {
+            let ctx = (api.heif_context_alloc)();
+            let fail = |e: String| {
+                (api.heif_context_free)(ctx);
+                e
+            };
+            (api.heif_context_read_from_memory_without_copy)(
+                ctx,
+                data.as_ptr(),
+                data.len(),
+                std::ptr::null_mut(),
+            )
+            .ok()
+            .map_err(fail)?;
+            let mut handle = std::ptr::null_mut();
+            (api.heif_context_get_primary_image_handle)(ctx, &mut handle)
+                .ok()
+                .map_err(fail)?;
+            Ok(Self {
+                api,
+                ctx,
+                handle,
+                _data: data,
+            })
+        }
+    }
+
+    /// Size as displayed (libheif applies the file's rotation and mirroring).
+    pub fn size(&self) -> (u32, u32) {
+        unsafe {
+            (
+                (self.api.heif_image_handle_get_width)(self.handle).max(0) as u32,
+                (self.api.heif_image_handle_get_height)(self.handle).max(0) as u32,
+            )
+        }
+    }
+
+    fn decode_handle(&self, handle: Ptr) -> Result<Image, String> {
+        unsafe {
+            let mut img = std::ptr::null_mut();
+            (self.api.heif_decode_image)(
+                handle,
+                &mut img,
+                COLORSPACE_RGB,
+                CHROMA_RGBA,
+                std::ptr::null_mut(),
+            )
+            .ok()?;
+            let out = to_bgra(self.api, img);
+            (self.api.heif_image_release)(img);
+            out.ok_or_else(|| "no pixels".to_string())
+        }
+    }
+
+    /// The full image, upright, as premultiplied BGRA.
+    pub fn decode(&self) -> Result<Image, String> {
+        self.decode_handle(self.handle)
+    }
+
+    /// The embedded thumbnail (iPhone: about 320 px), if the file has one.
+    pub fn thumbnail(&self) -> Option<Image> {
+        unsafe {
+            if (self.api.heif_image_handle_get_number_of_thumbnails)(self.handle) < 1 {
+                return None;
+            }
+            let mut id = 0u32;
+            (self.api.heif_image_handle_get_list_of_thumbnail_IDs)(self.handle, &mut id, 1);
+            let mut th = std::ptr::null_mut();
+            (self.api.heif_image_handle_get_thumbnail)(self.handle, id, &mut th)
+                .ok()
+                .ok()?;
+            let img = self.decode_handle(th).ok();
+            (self.api.heif_image_handle_release)(th);
+            img
+        }
+    }
+
+    /// The embedded ICC profile (iPhone: Display P3), if any.
+    pub fn icc_profile(&self) -> Option<Vec<u8>> {
+        unsafe {
+            let n = (self.api.heif_image_handle_get_raw_color_profile_size)(self.handle);
+            if n == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; n];
+            (self.api.heif_image_handle_get_raw_color_profile)(self.handle, buf.as_mut_ptr() as _)
+                .ok()
+                .ok()?;
+            Some(buf)
+        }
+    }
+}
+
+/// Encode RGB pixels as a HEIC file with Kvazaar (tests now; Save in 0.4). `path` must be ASCII.
+pub fn encode_rgb(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
+    let api = api().ok_or("heif.dll not found")?;
+    let c_path = std::ffi::CString::new(path.to_str().ok_or("path")?).map_err(|e| e.to_string())?;
+    unsafe {
+        let ctx = (api.heif_context_alloc)();
+        let mut img = std::ptr::null_mut();
+        let result = (|| {
+            (api.heif_image_create)(
+                width as c_int,
+                height as c_int,
+                COLORSPACE_RGB,
+                CHROMA_RGB,
+                &mut img,
+            )
+            .ok()?;
+            (api.heif_image_add_plane)(
+                img,
+                CHANNEL_INTERLEAVED,
+                width as c_int,
+                height as c_int,
+                8,
+            )
+            .ok()?;
+            let mut stride = 0usize;
+            let plane = (api.heif_image_get_plane2)(img, CHANNEL_INTERLEAVED, &mut stride);
+            for y in 0..height as usize {
+                let src = &rgb[y * width as usize * 3..(y + 1) * width as usize * 3];
+                std::ptr::copy_nonoverlapping(src.as_ptr(), plane.add(y * stride), src.len());
+            }
+            let mut enc = std::ptr::null_mut();
+            (api.heif_context_get_encoder_for_format)(ctx, COMPRESSION_HEVC, &mut enc).ok()?;
+            let r = (api.heif_context_encode_image)(
+                ctx,
+                img,
+                enc,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            (api.heif_encoder_release)(enc);
+            r.ok()?;
+            (api.heif_context_write_to_file)(ctx, c_path.as_ptr()).ok()
+        })();
+        if !img.is_null() {
+            (api.heif_image_release)(img);
+        }
+        (api.heif_context_free)(ctx);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heic_round_trip_with_kvazaar_and_libde265() {
+        if !available() {
+            eprintln!("heif.dll not found: HEIC test skipped (see docs/plan.md, Native libraries)");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lumita-heif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.heic");
+        let (w, h) = (256u32, 192u32);
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i..i + 3].copy_from_slice(&[
+                    (x * 255 / (w - 1)) as u8,
+                    (y * 255 / (h - 1)) as u8,
+                    96,
+                ]);
+            }
+        }
+        encode_rgb(&path, w, h, &rgb).unwrap();
+
+        let f = HeifFile::open(&path).unwrap();
+        assert_eq!(f.size(), (w, h));
+        let img = f.decode().unwrap();
+        assert_eq!((img.width, img.height), (w, h));
+        // Lossy HEVC: colors close to the source gradient (BGRA order).
+        let [b, g, r, a] = img.pixel(128, 96);
+        assert_eq!(a, 255);
+        let near = |v: u8, e: u32| (i32::from(v) - e as i32).abs() <= 16;
+        assert!(
+            near(r, 128 * 255 / 255) && near(g, 96 * 255 / 191) && near(b, 96),
+            "{r} {g} {b}"
+        );
+        assert!(
+            f.thumbnail().is_none(),
+            "the encoder writes no thumbnail by default"
+        );
+        drop(f);
+
+        // Through the codec, like any photo: header, screen-size decode, a tile.
+        let c = crate::Codec::new().unwrap();
+        let p = c.open(&path).unwrap();
+        assert_eq!(
+            (p.width, p.height, p.container),
+            (w, h, crate::Container::Heif)
+        );
+        let scr = c.decode_scaled(&p, 128, 128).unwrap();
+        assert_eq!((scr.width, scr.height), (128, 96));
+        let tile = c
+            .decode_region(&p, crate::tiles::Rect::new(0, 0, 64, 64))
+            .unwrap();
+        assert_eq!((tile.width, tile.height), (64, 64));
+        assert!(HeifFile::open(&dir.join("missing.heic")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

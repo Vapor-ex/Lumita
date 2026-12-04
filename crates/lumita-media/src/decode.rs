@@ -68,9 +68,18 @@ impl Container {
     }
 }
 
+/// HEIC through libheif: the file, and its full decode once needed (libde265 has no scaled
+/// decoding, so every stage after the thumbnail starts from the full image).
+struct HeifPart {
+    file: crate::heif::HeifFile,
+    full: std::cell::OnceCell<IWICBitmapSource>,
+}
+
 /// An opened photo: header read, pixels not yet decoded.
 pub struct Photo {
-    frame: IWICBitmapFrameDecode,
+    /// The WIC frame; `None` for HEIC, which libheif decodes.
+    frame: Option<IWICBitmapFrameDecode>,
+    heif: Option<HeifPart>,
     /// Stored pixel size (before orientation).
     pub width: u32,
     pub height: u32,
@@ -88,14 +97,16 @@ impl Photo {
 
     /// Camera, lens, exposure and place for the info panel.
     pub fn info(&self) -> crate::metadata::Info {
-        unsafe { self.frame.GetMetadataQueryReader() }
+        self.frame
+            .as_ref()
+            .and_then(|f| unsafe { f.GetMetadataQueryReader() }.ok())
             .map(|q| crate::metadata::read_info(&q))
             .unwrap_or_default()
     }
 
     /// EXIF date taken, `"YYYY:MM:DD HH:MM:SS"` (sorts as text), if the file has one.
     pub fn date_taken(&self) -> Option<String> {
-        read_date_taken(&self.frame)
+        self.frame.as_ref().and_then(read_date_taken)
     }
 
     /// Whether the photo carries its own color profile (for example Display P3).
@@ -146,6 +157,14 @@ impl Codec {
 
     /// Read the header: size, orientation, format. Fast; no pixels are decoded.
     pub fn open(&self, path: &Path) -> Result<Photo> {
+        let heic = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ["heic", "heif", "hif"]
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(e))
+        });
+        if heic {
+            return self.open_heif(path);
+        }
         unsafe {
             let dec = self.f.CreateDecoderFromFilename(
                 &HSTRING::from(path.as_os_str()),
@@ -160,7 +179,8 @@ impl Codec {
             let orientation = Orientation::from_exif(read_orientation(&frame).unwrap_or(1));
             let profile = color::embedded_profile(&self.f, &frame);
             Ok(Photo {
-                frame,
+                frame: Some(frame),
+                heif: None,
                 width: w,
                 height: h,
                 orientation,
@@ -170,11 +190,70 @@ impl Codec {
         }
     }
 
-    /// The small preview most cameras embed (EXIF thumbnail), in stored orientation. `None` if
-    /// the file has none.
+    /// HEIC/HEIF through libheif, which applies the file's rotation itself.
+    fn open_heif(&self, path: &Path) -> Result<Photo> {
+        let file = crate::heif::HeifFile::open(path)
+            .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
+        let (width, height) = file.size();
+        let profile = file
+            .icc_profile()
+            .and_then(|icc| color::from_bytes(&self.f, &icc).ok());
+        Ok(Photo {
+            frame: None,
+            heif: Some(HeifPart {
+                file,
+                full: std::cell::OnceCell::new(),
+            }),
+            width,
+            height,
+            orientation: Orientation::Normal,
+            container: Container::Heif,
+            profile,
+        })
+    }
+
+    /// Pixels as a WIC source (for HEIC, decoded by libheif on first use).
+    fn source(&self, p: &Photo) -> Result<IWICBitmapSource> {
+        if let Some(f) = &p.frame {
+            return f.cast();
+        }
+        let h = p
+            .heif
+            .as_ref()
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        if let Some(s) = h.full.get() {
+            return Ok(s.clone());
+        }
+        let img = h
+            .file
+            .decode()
+            .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
+        let src: IWICBitmapSource = self.bitmap(&img)?.cast()?;
+        let _ = h.full.set(src.clone());
+        Ok(src)
+    }
+
+    fn bitmap(&self, img: &Image) -> Result<IWICBitmap> {
+        unsafe {
+            self.f.CreateBitmapFromMemory(
+                img.width,
+                img.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                img.stride,
+                &img.pixels,
+            )
+        }
+    }
+
+    /// The small preview most cameras embed (EXIF thumbnail; HEIC thumbnail item), in stored
+    /// orientation. `None` if the file has none.
     pub fn embedded_preview(&self, p: &Photo) -> Option<Image> {
         unsafe {
-            let t = p.frame.GetThumbnail().ok()?;
+            let t: IWICBitmapSource = match (&p.frame, &p.heif) {
+                (Some(f), _) => f.GetThumbnail().ok()?,
+                (None, Some(h)) => self.bitmap(&h.file.thumbnail()?).ok()?.cast().ok()?,
+                _ => return None,
+            };
             self.finish(&t, Some(p)).ok()
         }
     }
@@ -206,7 +285,7 @@ impl Codec {
                 return Ok(reduced);
             }
         }
-        p.frame.cast()
+        self.source(p)
     }
 
     /// The viewer's screen-size stage: the photo decoded to **at least** fit `max_w × max_h`
@@ -249,7 +328,7 @@ impl Codec {
     /// JPEG decoding at a reduced size through the decoder's own scaling (IDCT at 1/2, 1/4, 1/8).
     fn dct_scaled(&self, p: &Photo, w: u32, h: u32) -> Option<IWICBitmapSource> {
         unsafe {
-            let t: IWICBitmapSourceTransform = p.frame.cast().ok()?;
+            let t: IWICBitmapSourceTransform = p.frame.as_ref()?.cast().ok()?;
             let (mut cw, mut ch) = (w, h);
             t.GetClosestSize(&mut cw, &mut ch).ok()?;
             let mut fmt = GUID_WICPixelFormat24bppBGR;
@@ -290,7 +369,7 @@ impl Codec {
                 Width: r.w as i32,
                 Height: r.h as i32,
             };
-            c.Initialize(&p.frame, &rect)?;
+            c.Initialize(&self.source(p)?, &rect)?;
             self.finish(&c.cast()?, Some(p))
         }
     }
@@ -423,6 +502,7 @@ fn transform_options(o: Orientation) -> WICBitmapTransformOptions {
 
 /// EXIF DateTimeOriginal ("YYYY:MM:DD HH:MM:SS", camera local time), if present.
 fn read_date_taken(frame: &IWICBitmapFrameDecode) -> Option<String> {
+    // (HEIC: EXIF from libheif's metadata block comes with the library index, 0.2.)
     use windows::Win32::System::Variant::VT_LPSTR;
     unsafe {
         let q = frame.GetMetadataQueryReader().ok()?;
