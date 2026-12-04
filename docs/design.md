@@ -30,7 +30,7 @@ Lumita is a calm, local photo app for Windows 11: a borderless viewer for every 
 
 1. **Instant.** A double-click shows the photo before you notice the app starting. Every design choice is measured against the [budgets](#12-performance-budgets).
 2. **Calm.** Photos fill the space; controls float, fade when idle and never jump around. The same month always looks the same.
-3. **Local and read-only.** Lumita never moves, renames, copies, edits or deletes your photos, never writes into your photo folders on its own, and never uploads anything. Everything it knows lives in its own database and cache. The only exception is explicit: saving an edit writes a new file, to a location you choose (see [Edits](#56-edits)).
+3. **Local, and hands off unless you act.** Lumita never moves, renames or copies your photos, and never uploads anything. Indexing, albums, favorites and everything else it knows live in its own database and cache. A photo file changes only when **you** save an edit or delete it, exactly as in Windows Photos, with safety nets: deletes go to the Recycle Bin and every edit can be reverted for 30 days ([§5.6](#56-edits), [§5.7](#57-delete)). There is no XMP or other metadata export.
 4. **Quiet.** No tray icon, no start at sign-in, no service, no scheduled task. Lumita runs while one of its windows is open and exits when the last one closes.
 5. **Windows only.** Built for Windows 11 with native APIs, not a cross-platform port.
 6. **Free and open.** MIT-licensed, with only permissively licensed models and libraries (or LGPL libraries linked dynamically).
@@ -149,7 +149,34 @@ A frosted pop-up inside the window (WinUI, loaded on first use): date and time, 
 
 ### 5.6 Edits
 
-The Windows Photos basics: rotate, crop and straighten, light and color adjustments, and later filters. Edits are non-destructive while you work. Because Lumita never changes your photos, **"Save" always creates a new file** through a standard Save dialog: you choose the folder and name (suggested: `IMG_1234 (edited).jpg`), and the original stays untouched. Nothing is written without that explicit step. Rotate is a view-only rotation until you save a copy. Also: set as desktop or lock-screen background, print, share (the Windows share sheet), and slideshow.
+The Windows Photos basics: rotate, crop and straighten, light and color adjustments, and later filters, so Lumita is the only app you need after a double-click. Edits are non-destructive while you work and are written only when you choose:
+
+- **Save** writes the edited photo **in place**, in its own folder with its own name. **Save as copy** writes a new file through a Save dialog (suggested name `IMG_1234 (edited).jpg`).
+- **Revert to original, for 30 days.** Before overwriting, Lumita moves the untouched original into its own cache (`%LOCALAPPDATA%\Lumita\originals`). "Revert to original" in the edit panel restores it. Originals older than 30 days are purged, matching the removal policy. Settings show the space used and can turn this off.
+- **Lossless rotation.** Rotate (from the toolbar or the edit panel) changes only the orientation tag, as Windows Photos did, so the image is never recompressed. Crop and adjustments re-encode once, from the original rather than from an earlier edit, so repeated edits don't degrade quality.
+- **Metadata is preserved:** date taken, location, camera and exposure details, the color profile and the Live Photo content identifier are copied into the saved file. The orientation tag is reset after a re-encode that applies the rotation.
+- **Safe writes:** the edited image is written to a temporary file in the same folder, then swapped in atomically, so a crash or full disk can never leave a half-written photo.
+- **Formats:**
+
+  | Original | Save (in place) | Save as copy |
+  |---|---|---|
+  | JPEG, PNG, WebP | Same format, high quality (JPEG keeps its chroma subsampling) | JPEG, PNG, WebP or HEIC |
+  | HEIC / HEIF | HEIC, encoded with **Kvazaar** (BSD-licensed; x265 is GPL and is avoided) | JPEG or HEIC |
+  | RAW (DNG, CR3, NEF…) | Not possible: Lumita cannot write RAW files | JPEG or HEIC (the only option) |
+  | Video | Not in early versions | Trim later |
+
+- **Lumita updates its index itself** after a save (same asset, new version), so thumbnails and the library refresh immediately rather than waiting for change detection.
+
+Also: set as desktop or lock-screen background, print, share (the Windows share sheet), and slideshow.
+
+### 5.7 Delete
+
+- **Delete** (key or toolbar) sends the photo, and its paired Live Photo video, to the **Recycle Bin**, through the same Windows file operation Explorer uses. Nothing is deleted permanently.
+- **No confirmation dialog.** An **Undo** toast stays for a few seconds instead and restores the file if clicked. The viewer moves to the next photo straight away.
+- **Where there is no Recycle Bin** (network shares, and many USB sticks and SD cards), Lumita asks first, because the delete would be permanent.
+- **Cloud folders** (iCloud Photos, OneDrive): deleting the local file also deletes it from the cloud and the user's other devices, because that is how those sync apps work. The first delete in such a folder says so once.
+- **The library follows:** the asset is marked removed straight away and purged after 30 days. Restoring the file from the Recycle Bin re-links it with its albums and favorites, through the fingerprint ([§6.3](#63-identity-assets-and-files)).
+- Removing a photo **from an album** only removes it from the album and never touches the file.
 
 ## 6. Library model
 
@@ -161,7 +188,7 @@ A **source** is a folder Lumita watches, such as Pictures, the iCloud Photos fol
 
 - **Folders view** mirrors the real folder tree of each source, read-only.
 - **Albums, favorites and pins** are virtual: rows in Lumita's database pointing at assets. A photo can be in many albums without existing twice on disk.
-- Removing a photo from an album never touches the file. Deleting a file is not offered in version 1 except as "Show in folder".
+- Removing a photo from an album never touches the file. Deleting a photo sends the file to the Recycle Bin ([§5.7](#57-delete)).
 
 ### 6.3 Identity: assets and files
 
@@ -343,14 +370,14 @@ Measured on a mid-range laptop with an SSD (the test machine: Intel Core with in
 
 - No network access except downloading models from a fixed, documented URL when a smart feature is first used, and an opt-in update check if added later. No analytics.
 - The database and caches contain thumbnails, places and (if enabled) face vectors: they stay in the user's profile and can be wiped from settings ("Clear library data").
-- Lumita opens photo files read-only and never writes into sources.
+- Lumita reads photo files read-only. It writes to a photo file only when the user saves an edit or deletes it ([§5.6](#56-edits), [§5.7](#57-delete)), and keeps the original for 30 days so that every edit can be reverted.
 
 ## 16. Roadmap
 
-1. **Viewer (version 0.1):** borderless window, natural sizing, progressive display, zoom and pan, filmstrip (folder), auto-hide and immersive, info panel, rotate (view), JPEG/PNG/HEIC/RAW preview/video, MSIX with "Set default".
+1. **Viewer (version 0.1):** borderless window, natural sizing, progressive display, zoom and pan, filmstrip (folder), auto-hide and immersive, info panel, lossless rotate (saved in place), delete to the Recycle Bin with undo, JPEG/PNG/HEIC/RAW preview/video, MSIX with "Set default".
 2. **Library (0.2):** sources and first launch, index with identity and change detection, folders, years / months / all, albums, favorites, pins, recents, viewer ↔ library fly animation.
 3. **Smart (0.3):** search, screenshots, Live Photos, places and travel, quality scores and better mosaics, "Prepare library now".
-4. **Edits and polish (0.4):** crop, straighten, light and color, save as copy, slideshow, wallpaper, print.
+4. **Edits and polish (0.4):** crop, straighten, light and color, save in place or as a copy, revert to original, slideshow, wallpaper, print.
 5. **People (0.5):** opt-in faces.
 
 ## 17. Open questions

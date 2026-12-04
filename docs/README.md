@@ -12,7 +12,7 @@ Decisions made while designing Lumita, newest last.
 | 2 | Name **Lumita** (display name "Lumita Photos") | Clean on GitHub, winget and the Store; avoids Microsoft and Apple trademarks |
 | 3 | Rust for core and renderer; WinUI only for panels; a spike decides how WinUI is hosted | Rust preferred; only a thin layer is at risk |
 | 4 | Index in place; albums, favorites and pins are virtual | Never move or copy photos |
-| 5 | Lumita never changes photos or writes into photo folders on its own; no XMP export | Originals stay untouched; a saved edit is a new file, written only when the user saves it and where they choose |
+| 5 | Lumita never writes to photos on its own; no XMP export | Indexing and albums never touch files |
 | 6 | Identity = asset + file records (NTFS file ID, fingerprint) | Albums survive renames and moves, even across drives |
 | 7 | No duplicate detection or duplicate collection | Duplicates are rare and usually intentional |
 | 8 | Deleted photos kept in the index for 30 days | Restores from the Recycle Bin keep their albums |
@@ -28,3 +28,6 @@ Decisions made while designing Lumita, newest last.
 | 18 | HEIC via libheif, HEVC video via FFmpeg with GPU decoding | Users never need the paid HEVC extension |
 | 19 | Smart features on-device, only while open and on AC power | Battery and quiet |
 | 20 | People last, opt-in, permissive models only | Hardest part; privacy |
+| 21 | **Save** writes the edit into the original photo (plus "Save as copy"); **Delete** sends the photo to the Recycle Bin | One app after a double-click, like Windows Photos: no trip to Explorer to delete, no separate editor |
+| 22 | Safety nets: originals kept 30 days for "Revert to original"; Undo toast instead of a delete confirmation; confirm only where no Recycle Bin exists | Editing and deleting real files must be reversible |
+| 23 | Lossless rotation via the orientation tag; metadata preserved; atomic writes; RAW edits only as copies; HEIC encoded with Kvazaar (BSD) | Quality, safety and licensing |
