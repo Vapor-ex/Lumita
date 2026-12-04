@@ -7,6 +7,8 @@ name = "lumita"
 version = "0.1.0"
 dependencies = [
  "lumita-core",
+ "lumita-media",
+ "lumita-render",
  "windows",
 ]
 
@@ -30,7 +32,9 @@ dependencies = [
 name = "lumita-render"
 version = "0.1.0"
 dependencies = [
+ "lumita-media",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

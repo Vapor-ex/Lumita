@@ -4,3 +4,4 @@ pub mod delete;
 pub mod folder;
 pub mod originals;
 pub mod register;
+pub mod settings;
