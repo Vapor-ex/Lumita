@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result};
 
-use crate::worker::{Kind, Request, Worker};
+use crate::worker::{Kind, Request, Worker, is_video};
 use crate::{instance, timing};
 
 /// Posted by the decode worker when results are waiting.
@@ -42,13 +42,20 @@ const TIMER_IDLE: usize = 2;
 /// How long the Undo toast (and Ctrl+Z) stays after a delete; the same for local and cloud
 /// folders (the user asked for 10–30 s).
 const TOAST_SECS: f32 = 15.0;
+/// How long a notice (a photo that cannot be shown) stays.
+const NOTICE_SECS: f32 = 6.0;
 /// Cross-fade from the embedded preview to the sharp photo (design §5.2).
 const CROSS_FADE: f64 = 0.15;
 
 /// The photo on screen.
 struct Current {
     path: PathBuf,
-    photo: Photo,
+    /// The opened photo; `None` until a video or a cloud file has been read by the worker.
+    photo: Option<Photo>,
+    /// Size as displayed (after orientation). A guess from the thumbnail's shape while
+    /// `size_known` is false (videos and cloud files until the worker has read them).
+    size: (u32, u32),
+    size_known: bool,
     preview: Option<GpuPhoto>,
     sharp: Option<GpuPhoto>,
     /// The cross-fade has finished: the preview is no longer drawn under the sharp photo.
@@ -59,15 +66,29 @@ struct Current {
     when: Option<String>,
 }
 
+/// A display size with the thumbnail's shape, large enough to open at the usual size (the real
+/// size arrives once the worker has read the file).
+fn guess_size(t: &GpuPhoto) -> (u32, u32) {
+    let px = unsafe { t.bitmap.GetPixelSize() };
+    let (w, h) = t
+        .orientation
+        .display_size(px.width.max(1), px.height.max(1));
+    if w >= h {
+        (4032, (4032 * h / w).max(1))
+    } else {
+        ((4032 * w / h).max(1), 4032)
+    }
+}
+
 /// The photo's date taken (EXIF; local time as the camera wrote it), else the file's modified
 /// time in local time, formatted with the user's long date and short time formats.
-fn when_taken(photo: &Photo, path: &Path) -> Option<String> {
+fn when_taken(photo: Option<&Photo>, path: &Path) -> Option<String> {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::Globalization::{
         DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
     };
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    let st = if let Some(d) = photo.date_taken() {
+    let st = if let Some(d) = photo.and_then(Photo::date_taken) {
         // "YYYY:MM:DD HH:MM:SS"
         let n = |r: std::ops::Range<usize>| d.get(r)?.parse::<u16>().ok();
         SYSTEMTIME {
@@ -166,6 +187,8 @@ pub struct App {
         std::time::Instant,
         Option<String>,
     )>,
+    /// A short message in the toast's place (a photo that cannot be shown), and when.
+    notice: Option<(String, std::time::Instant)>,
     /// The filmstrip and position before the last delete, put back as they were by Undo.
     undo_strip: Option<(Vec<PathBuf>, usize)>,
     originals: Option<lumita_core::originals::Originals>,
@@ -218,7 +241,12 @@ impl App {
             .unwrap_or_default();
 
         // Open the photo before the window exists, so its size is known.
-        let opened = path.as_deref().and_then(|p| codec.open(p).ok());
+        // Videos and cloud files are opened by the worker instead (reading a cloud file
+        // downloads it; it must not hold up the window).
+        let opened = path
+            .as_deref()
+            .filter(|p| !is_video(p) && !lumita_media::shell::is_cloud_only(p))
+            .and_then(|p| codec.open(p).ok());
         timing::mark("header");
 
         unsafe {
@@ -295,6 +323,7 @@ impl App {
                 immersive: false,
                 undo: None,
                 undo_strip: None,
+                notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
             });
@@ -354,7 +383,7 @@ impl App {
             timing::mark("gfx");
             app.gfx = Some(gfx);
             app.gfx()?.set_opacity(Layer::Sharp, 0.0)?;
-            if let (Some(p), Some(path)) = (opened, path) {
+            if let (Some(p), Some(path)) = (opened, path.clone()) {
                 let orientation = p.orientation;
                 let preview = match preview {
                     Some(img) => Some(app.gfx()?.upload(&img, orientation)?),
@@ -366,9 +395,12 @@ impl App {
                         f
                     })
                     .unwrap_or_else(|_| vec![path.clone()]);
+                let size = p.display_size();
                 app.current = Some(Current {
                     path,
-                    photo: p,
+                    photo: Some(p),
+                    size,
+                    size_known: true,
                     preview,
                     sharp: None,
                     settled: false,
@@ -390,7 +422,7 @@ impl App {
             app.load_sharp()?;
             timing::mark("sharp_pixels");
             if let Some(c) = &mut app.current {
-                c.when = when_taken(&c.photo, &c.path);
+                c.when = when_taken(c.photo.as_ref(), &c.path);
             }
             app.render_overlay()?;
             app.gfx()?.commit()?;
@@ -407,6 +439,18 @@ impl App {
             }));
             if let Some(w) = &app.worker {
                 w.set_display_profile(display::color_profile(monitor));
+            }
+            // A video, a cloud file or a photo that failed: open it through the worker.
+            if app.current.is_none()
+                && let Some(p) = path.as_deref()
+            {
+                app.files = lumita_core::folder::listing(p)
+                    .map(|(f, i)| {
+                        app.index = i;
+                        f
+                    })
+                    .unwrap_or_else(|_| vec![p.to_path_buf()]);
+                app.open(p)?;
             }
             app.request_neighbours_and_thumbs();
             app.sort_by_date();
@@ -468,7 +512,7 @@ impl App {
 
     fn sizing(&self) -> Option<Sizing> {
         let c = self.current.as_ref()?;
-        let (w, h) = c.photo.display_size();
+        let (w, h) = c.size;
         Some(Sizing::new(
             w,
             h,
@@ -581,14 +625,22 @@ impl App {
         let hover = self.hover;
         let n = self.files.len();
         let index = self.index;
-        let toast = self
+        let undo_toast = self
             .undo
             .as_ref()
             .is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() < TOAST_SECS);
-        let toast_text = match self.undo.as_ref().and_then(|(_, _, c)| c.as_deref()) {
-            Some(cloud) => format!("Deleted from {cloud}  ·  Undo"),
-            None => "Deleted  ·  Undo".to_string(),
+        // The Undo toast, else a notice (a photo that cannot be shown), in the same place.
+        let toast_text = if undo_toast {
+            Some(
+                match self.undo.as_ref().and_then(|(_, _, c)| c.as_deref()) {
+                    Some(cloud) => format!("Deleted from {cloud}  ·  Undo"),
+                    None => "Deleted  ·  Undo".to_string(),
+                },
+            )
+        } else {
+            self.notice.as_ref().map(|(text, _)| text.clone())
         };
+        let toast = toast_text.is_some();
         let self_has_photo = self.current.is_some();
         let when = self.current.as_ref().and_then(|c| c.when.clone());
         let (ww0, wh0) = self
@@ -700,10 +752,12 @@ impl App {
             }
         }
         // "Deleted · Undo" toast (design §5.7).
-        if toast {
+        if let Some(text) = &toast_text {
             let t = toast_rect(ww);
+            let w = (g.text_width(text, 14.0)? + 48.0).max(t.right - t.left);
+            let t = rect(ww / 2.0 - w / 2.0, t.top, ww / 2.0 + w / 2.0, t.bottom);
             g.fill_round(t, 18.0, color(0x202020, 0.88))?;
-            g.text(&toast_text, t, 14.0, color(0xffffff, 0.95))?;
+            g.text(text, t, 14.0, color(0xffffff, 0.95))?;
         }
         g.end(Layer::Overlay)
     }
@@ -721,8 +775,11 @@ impl App {
         let Some(c) = &self.current else {
             return Ok(());
         };
-        let img = self.codec.decode_screen(&c.photo, w.max(1), h.max(1))?;
-        let orientation = c.photo.orientation;
+        let Some(photo) = &c.photo else {
+            return Ok(());
+        };
+        let img = self.codec.decode_screen(photo, w.max(1), h.max(1))?;
+        let orientation = photo.orientation;
         let sharp = self.gfx()?.upload(&img, orientation)?;
         if let Some(c) = &mut self.current {
             let bytes = u64::from(img.width) * u64::from(img.height) * 4;
@@ -759,15 +816,29 @@ impl App {
     /// Show another photo in the same window, which keeps its size (design §3). A prefetched
     /// photo appears at once; otherwise its thumbnail stands in until the worker delivers.
     fn open(&mut self, path: &Path) -> Result<()> {
-        let photo = self.codec.open(path)?;
-        let when = when_taken(&photo, path);
         let key = path.to_path_buf();
         let cached = self.sharp_cache.get(&key).cloned();
         let preview = self.thumbs.get(&key).cloned();
+        // Videos and cloud files are read by the worker (a cloud file downloads first): until
+        // then the thumbnail stands in, and its shape gives the size.
+        let lazy = is_video(path) || lumita_media::shell::is_cloud_only(path);
+        let photo = if lazy {
+            None
+        } else {
+            Some(self.codec.open(path)?)
+        };
+        let (size, size_known) = match (&photo, &preview) {
+            (Some(p), _) => (p.display_size(), true),
+            (None, Some(t)) => (guess_size(t), false),
+            (None, None) => ((4032, 3024), false),
+        };
+        let when = when_taken(photo.as_ref(), path);
         let instant = cached.is_some();
         self.current = Some(Current {
             path: key.clone(),
             photo,
+            size,
+            size_known,
             preview,
             sharp: cached,
             settled: instant,
@@ -837,10 +908,38 @@ impl App {
     /// Results from the decode worker.
     fn on_decoded(&mut self) -> Result<()> {
         let (mut photo_changed, mut strip_changed, mut fade_in) = (false, false, false);
-        while let Some(d) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
+        while let Some(outcome) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
+            let d = match outcome {
+                Ok(d) => d,
+                Err(f) => {
+                    self.on_failed(&f)?;
+                    continue;
+                }
+            };
             let gpu = self.gfx()?.upload(&d.image, d.orientation)?;
             let bytes = u64::from(d.image.width) * u64::from(d.image.height) * 4;
             let is_current = self.current.as_ref().is_some_and(|c| c.path == d.path);
+            // The real size, once the worker has read a video or a cloud file; until then the
+            // thumbnail's shape.
+            if is_current
+                && let Some(c) = &mut self.current
+                && !c.size_known
+            {
+                match d.size {
+                    Some(size) => {
+                        c.size = size;
+                        c.size_known = true;
+                    }
+                    None => c.size = guess_size(&gpu),
+                }
+                photo_changed = true;
+                // A cloud photo is on this PC now: open it for its date and later zooming.
+                if c.photo.is_none() && !is_video(&c.path) && c.size_known {
+                    c.photo = self.codec.open(&c.path).ok();
+                    c.when = when_taken(c.photo.as_ref(), &c.path);
+                    strip_changed = true;
+                }
+            }
             match d.kind {
                 Kind::Thumb(_) => {
                     self.thumbs.insert(d.path.clone(), gpu.clone(), bytes, &[]);
@@ -915,6 +1014,30 @@ impl App {
             self.gfx()?.commit()?;
         }
         Ok(())
+    }
+
+    /// A request the worker could not serve: for the photo on screen, say why.
+    fn on_failed(&mut self, f: &crate::worker::Failed) -> Result<()> {
+        timing::log(&format!(
+            "decode {:?} {}: {}",
+            f.kind,
+            f.path.display(),
+            f.error
+        ));
+        let on_screen = self.current.as_ref().is_some_and(|c| c.path == f.path);
+        if !on_screen || !matches!(f.kind, Kind::Screen(..)) {
+            return Ok(());
+        }
+        let text = match lumita_core::delete::cloud_provider(&f.path) {
+            Some(cloud) if lumita_media::shell::is_cloud_only(&f.path) => {
+                format!("Can't download this from {cloud} right now")
+            }
+            _ if is_video(&f.path) => "Lumita can't play this video".to_string(),
+            _ => "Lumita can't open this file".to_string(),
+        };
+        self.notice = Some((text, std::time::Instant::now()));
+        self.render_overlay()?;
+        self.gfx()?.commit()
     }
 
     /// A photo handed over by a later double-click (single instance, #13).
@@ -1144,6 +1267,15 @@ impl App {
             self.render_overlay()?;
             self.gfx()?.commit()?;
         }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= NOTICE_SECS)
+        {
+            self.notice = None;
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
         self.update_controls()
     }
 
@@ -1248,8 +1380,8 @@ impl App {
     fn request_full(&mut self) {
         let (bw, bh) = self.screen_box();
         let Some(c) = &mut self.current else { return };
-        let (w, h) = c.photo.display_size();
-        if c.full_requested || (w <= bw && h <= bh) {
+        let (w, h) = c.size;
+        if c.full_requested || !c.size_known || is_video(&c.path) || (w <= bw && h <= bh) {
             return;
         }
         c.full_requested = true;
@@ -1552,10 +1684,6 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             }
             done
         }
-        // Keep the frost while another window is active (#52): DWM shows the backdrop as long as
-        // the window's frame is drawn active, and Lumita has no frame that would show the
-        // difference. Focus and keyboard input are not affected.
-        WM_NCACTIVATE => Ok(Some(unsafe { DefWindowProcW(hwnd, msg, WPARAM(1), lp) })),
         WM_APP_SORTED => {
             app.on_sorted()?;
             done
