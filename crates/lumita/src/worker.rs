@@ -27,6 +27,8 @@ pub enum Kind {
     Strip { tiles: usize, px: u32 },
     /// One frame of a strip: its place and its time (milliseconds).
     StripFrame { i: usize, of: usize, ms: u64 },
+    /// A library thumbnail (JPEG) at `offset` in the pack file named by the request's path.
+    Packed { id: i64, offset: u64, len: u32 },
 }
 
 /// The largest texture side every Direct3D 11 GPU supports.
@@ -73,7 +75,7 @@ impl Kind {
     fn priority(&self) -> u8 {
         match self {
             Kind::Preview => 0,
-            Kind::Screen(..) => 1,
+            Kind::Screen(..) | Kind::Packed { .. } => 1,
             Kind::Full | Kind::Strip { .. } | Kind::StripFrame { .. } => 2,
             Kind::Thumb(_) => 3,
         }
@@ -132,7 +134,7 @@ fn decode_photo(codec: &Codec, req: &Request) -> windows::core::Result<Decoded> 
             .embedded_preview(&photo)
             .map(Ok)
             .unwrap_or_else(|| codec.decode_scaled(&photo, n, n)),
-        Kind::Strip { .. } | Kind::StripFrame { .. } => {
+        Kind::Strip { .. } | Kind::StripFrame { .. } | Kind::Packed { .. } => {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
     }?;
@@ -202,6 +204,26 @@ fn run(
         }
         // Skip work the UI no longer wants: the user moved on.
         if req.generation < current.load(Ordering::Acquire) {
+            continue;
+        }
+        // Library thumbnails: read from their pack, decode (they are small JPEGs).
+        if let Kind::Packed { offset, len, .. } = req.kind {
+            let image = lumita_core::library::read_thumb(&req.path, offset, len)
+                .ok()
+                .and_then(|jpeg| codec.decode_bytes(&jpeg).ok());
+            if let Some(image) = image {
+                let d = Decoded {
+                    path: req.path.clone(),
+                    kind: req.kind.clone(),
+                    image,
+                    orientation: Orientation::Normal,
+                    size: None,
+                };
+                if out.send(Ok(d)).is_err() {
+                    return;
+                }
+                wake();
+            }
             continue;
         }
         // Thumbnails and previews of cloud files come from the shell: reading the file would
@@ -283,7 +305,7 @@ fn decode_video(req: &Request) -> Vec<Decoded> {
             })
             .collect(),
         // Videos are not zoomed (the poster frame stands in until playback, #20).
-        Kind::Full | Kind::StripFrame { .. } => Vec::new(),
+        Kind::Full | Kind::StripFrame { .. } | Kind::Packed { .. } => Vec::new(),
     }
 }
 

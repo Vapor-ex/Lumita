@@ -62,6 +62,9 @@ pub struct Tile {
     pub color: Option<u32>,
     /// Where the thumbnail is: pack number, offset, length.
     pub thumb: Option<(u32, u64, u32)>,
+    pub path: PathBuf,
+    /// Videos: length in seconds.
+    pub duration: Option<f64>,
 }
 
 /// What a scan or the indexer reports.
@@ -190,6 +193,10 @@ impl Library {
 
     /// The default location: `%LOCALAPPDATA%\Lumita`.
     pub fn default_dir() -> Option<PathBuf> {
+        // LUMITA_DATA: another library folder (development and tests).
+        if let Some(d) = std::env::var_os("LUMITA_DATA") {
+            return Some(PathBuf::from(d));
+        }
         std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Lumita"))
     }
 
@@ -226,8 +233,8 @@ impl Library {
             Collection::Folder(f) => ("AND folder = ?1", Some(f.display().to_string())),
         };
         let sql = format!(
-            "SELECT id, taken, width, height, kind, color, thumb_pack, thumb_off, thumb_len
-             FROM assets WHERE removed IS NULL {filter} ORDER BY taken, id"
+            "SELECT id, taken, width, height, kind, color, thumb_pack, thumb_off, thumb_len,
+             path, duration FROM assets WHERE removed IS NULL {filter} ORDER BY taken, id"
         );
         let Ok(mut st) = c.prepare(&sql) else {
             return Vec::new();
@@ -254,6 +261,8 @@ impl Library {
                 },
                 color: r.get::<_, Option<i64>>(5)?.map(|c| c as u32),
                 thumb,
+                path: PathBuf::from(r.get::<_, String>(9)?),
+                duration: r.get(10)?,
             })
         };
         let rows = match &folder {
