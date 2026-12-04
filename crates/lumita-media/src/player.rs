@@ -619,25 +619,41 @@ impl Decoder {
                     (api.avcodec_send_packet)(self.dec, std::ptr::null());
                     self.receive_video(shared, target);
                     (api.avcodec_flush_buffers)(self.dec);
-                    let short = duration <= LOOP_UP_TO;
+                    // The end: the clock runs on the wall from here (the sound has run out), and
+                    // the last pictures and samples play out before anything else happens.
                     if let Ok(mut s) = shared.state.lock() {
-                        if short && s.playing {
-                            s.seek = Some((0.0, true));
-                            looped.store(true, Ordering::Release);
-                        } else {
-                            s.eof = true;
-                        }
+                        s.eof = true;
                     }
-                    if short && let Some((f, _)) = &feed {
-                        // The loop restarts the sound clock at 0 once the last samples played.
-                        wait_audio_drained(f, shared);
-                        if let Ok(mut f) = f.lock() {
+                    shared.changed.notify_all();
+                    if !play_out(shared, feed.as_ref()) {
+                        continue; // a seek or quit came in meanwhile
+                    }
+                    let Ok(mut s) = shared.state.lock() else {
+                        return;
+                    };
+                    if duration <= LOOP_UP_TO && s.playing {
+                        // Short clips loop: start over, exactly like a seek to the start.
+                        s.seek = Some((0.0, true));
+                        s.frames.clear();
+                        s.eof = false;
+                        s.wall = (0.0, Some(Instant::now()));
+                        if let Some((f, _)) = &feed
+                            && let Ok(mut f) = f.lock()
+                        {
                             f.reset(0.0);
                         }
-                        if let Ok(mut s) = shared.state.lock() {
-                            s.wall = (0.0, s.playing.then(Instant::now));
+                        looped.store(true, Ordering::Release);
+                    } else {
+                        // Longer videos stop on the last picture; Play starts over.
+                        s.playing = false;
+                        s.wall = (duration, None);
+                        if let Some((f, _)) = &feed
+                            && let Ok(mut f) = f.lock()
+                        {
+                            f.playing = false;
                         }
                     }
+                    drop(s);
                     shared.changed.notify_all();
                     continue;
                 }
@@ -820,22 +836,30 @@ impl Decoder {
     }
 }
 
-/// Wait until the device has played everything queued (end of a looping clip), or 1 s.
-fn wait_audio_drained(feed: &Mutex<crate::audio::Feed>, shared: &Shared) {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(1) {
-        if feed.lock().is_ok_and(|f| f.ring.is_empty()) {
-            break;
+/// At the end of the file: wait until every queued picture was shown and the sound played out
+/// (at most 3 s, paused time not counted). `false` if a seek or quit came first.
+fn play_out(shared: &Shared, feed: Option<&(Arc<Mutex<crate::audio::Feed>>, u32)>) -> bool {
+    let mut waited = Duration::ZERO;
+    let step = Duration::from_millis(5);
+    while waited < Duration::from_secs(3) {
+        let Ok(s) = shared.state.lock() else {
+            return false;
+        };
+        if s.quit || s.seek.is_some() {
+            return false;
         }
-        if shared
-            .state
-            .lock()
-            .is_ok_and(|s| s.quit || s.seek.is_some())
-        {
-            break;
+        let sound_done = feed.is_none_or(|(f, _)| f.lock().is_ok_and(|f| f.ring.is_empty()));
+        if s.frames.is_empty() && sound_done {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let playing = s.playing;
+        drop(s);
+        std::thread::sleep(step);
+        if playing {
+            waited += step;
+        }
     }
+    true
 }
 
 #[cfg(test)]
@@ -917,13 +941,30 @@ mod tests {
         };
         assert!((f.time - 0.5).abs() < 0.04, "{}", f.time);
 
-        // A 1 s clip loops when it reaches the end while playing.
+        // A 1 s clip loops when it reaches the end while playing, and keeps playing from the
+        // start: pictures near 0 s come again, and it loops a second time.
         p.play();
-        let t0 = Instant::now();
-        while !p.take_looped() {
-            let _ = p.take_frame();
-            assert!(t0.elapsed() < Duration::from_secs(4), "did not loop");
-            std::thread::sleep(Duration::from_millis(5));
+        for round in 0..2 {
+            let t0 = Instant::now();
+            while !p.take_looped() {
+                let _ = woken.recv_timeout(Duration::from_millis(20));
+                let _ = p.take_frame();
+                assert!(
+                    t0.elapsed() < Duration::from_secs(4),
+                    "did not loop ({round})"
+                );
+            }
+            let t0 = Instant::now();
+            loop {
+                let _ = woken.recv_timeout(Duration::from_millis(20));
+                if p.take_frame().is_some_and(|f| f.time < 0.5) {
+                    break;
+                }
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "stuck after loop {round}"
+                );
+            }
         }
     }
 }
