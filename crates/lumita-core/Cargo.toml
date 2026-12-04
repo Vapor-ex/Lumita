@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+lumita-media = { path = "../lumita-media" }
 windows-core = "0.62"
 
 [dependencies.windows]
