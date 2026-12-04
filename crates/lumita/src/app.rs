@@ -711,6 +711,8 @@ impl App {
                         photo_changed = true;
                     }
                 }
+                // Drawn by the video frame strip (#71), with playback.
+                Kind::Strip { .. } | Kind::StripFrame { .. } => {}
                 Kind::Screen(..) => {
                     let keep: Vec<PathBuf> =
                         filmstrip::prefetch_order(self.index, self.files.len())

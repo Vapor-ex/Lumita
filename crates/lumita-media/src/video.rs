@@ -327,15 +327,15 @@ fn q(r: AVRational) -> f64 {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Test helpers, also used by other crates' tests.
+#[doc(hidden)]
+pub mod testing {
     use super::*;
     use crate::ffmpeg::{AVERROR_EOF, AVFMT_GLOBALHEADER, AVIO_FLAG_WRITE};
-    use std::path::PathBuf;
 
     /// Write a test MP4 (MPEG-4 Part 2, FFmpeg's built-in encoder): `frames` frames at `fps`,
     /// one keyframe per second, frame `i` filled with brightness `20 + 7·i`.
-    pub(crate) fn write_test_video(path: &Path, frames: i64, fps: i32) -> Result<(), String> {
+    pub fn write_test_video(path: &Path, frames: i64, fps: i32) -> Result<(), String> {
         let api = ffmpeg::api().ok_or("no ffmpeg")?;
         let url = CString::new(path.to_str().unwrap()).unwrap();
         unsafe {
@@ -411,6 +411,13 @@ pub(crate) mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::testing::write_test_video;
+    use super::*;
+    use std::path::PathBuf;
 
     /// Brightness of a frame's center (gray test frames: any channel).
     fn level(img: &Image) -> i32 {
