@@ -4,6 +4,7 @@ pub mod color;
 pub mod decode;
 pub mod ffmpeg;
 pub mod heif;
+mod heif_rotate;
 pub mod metadata;
 pub mod orientation;
 pub mod raw;

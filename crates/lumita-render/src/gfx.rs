@@ -129,6 +129,9 @@ pub struct Gfx {
     dc: ID2D1DeviceContext,
     dcomp: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
+    root: IDCompositionVisual2,
+    /// Corner radius (DIP) everything is clipped to; 0 for square corners.
+    corners: f32,
     surfaces: Vec<Surface>,
     dxgi_factory: IDXGIFactory2,
     d3d: ID3D11Device,
@@ -157,6 +160,8 @@ impl Gfx {
                 dc,
                 dcomp,
                 _target: target,
+                root: root.clone(),
+                corners: 0.0,
                 surfaces: Vec::new(),
                 dxgi_factory,
                 d3d,
@@ -218,7 +223,40 @@ impl Gfx {
                     .ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
             }
         }
+        self.apply_clip()
+    }
+
+    /// Clip everything drawn to the window with rounded corners (`radius` DIP; 0: square), for
+    /// when DWM does not round the window itself (no backdrop). Takes effect at the next commit.
+    pub fn set_corner_radius(&mut self, radius: f32) -> Result<()> {
+        if radius != self.corners {
+            self.corners = radius;
+            self.apply_clip()?;
+        }
         Ok(())
+    }
+
+    fn apply_clip(&self) -> Result<()> {
+        unsafe {
+            if self.corners <= 0.0 {
+                return self.root.SetClip(None);
+            }
+            let clip = self.dcomp.CreateRectangleClip()?;
+            let r = self.corners * self.scale();
+            clip.SetLeft2(0.0)?;
+            clip.SetTop2(0.0)?;
+            clip.SetRight2(self.width as f32)?;
+            clip.SetBottom2(self.height as f32)?;
+            clip.SetTopLeftRadiusX2(r)?;
+            clip.SetTopLeftRadiusY2(r)?;
+            clip.SetTopRightRadiusX2(r)?;
+            clip.SetTopRightRadiusY2(r)?;
+            clip.SetBottomLeftRadiusX2(r)?;
+            clip.SetBottomLeftRadiusY2(r)?;
+            clip.SetBottomRightRadiusX2(r)?;
+            clip.SetBottomRightRadiusY2(r)?;
+            self.root.SetClip(&clip)
+        }
     }
 
     /// Scale factor (1.0 at 96 DPI).
@@ -520,7 +558,40 @@ impl Gfx {
         drawn
     }
 
+    /// The width (DIP) of one line of text at `size`.
+    pub fn text_width(&mut self, s: &str, size: f32) -> Result<f32> {
+        let format = self.text_format(size, false)?;
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let f = self
+            .dwrite
+            .as_ref()
+            .ok_or(windows::Win32::Foundation::E_FAIL)?;
+        unsafe {
+            let layout = f.CreateTextLayout(&wide, &format, 10_000.0, 1_000.0)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            Ok(m.widthIncludingTrailingWhitespace)
+        }
+    }
+
     fn draw_text(&mut self, s: &str, r: Rect, size: f32, c: Color, icons: bool) -> Result<()> {
+        let format = self.text_format(size, icons)?;
+        let brush = self.brush(c)?;
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            self.dc.DrawText(
+                &wide,
+                &format,
+                &r,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
+    fn text_format(&mut self, size: f32, icons: bool) -> Result<IDWriteTextFormat> {
         let key = (size * 10.0) as u32 | if icons { 1 << 31 } else { 0 };
         if !self.text_formats.iter().any(|(k, _)| *k == key) {
             if self.dwrite.is_none() {
@@ -559,19 +630,7 @@ impl Gfx {
             .find(|(k, _)| *k == key)
             .map(|(_, f)| f.clone())
             .ok_or(windows::Win32::Foundation::E_FAIL)?;
-        let brush = self.brush(c)?;
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            self.dc.DrawText(
-                &wide,
-                &format,
-                &r,
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-        Ok(())
+        Ok(format)
     }
 
     /// Ease-out cubic from `from` to `to` over `secs`, as a compositor animation.

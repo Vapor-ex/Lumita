@@ -1,6 +1,6 @@
 //! Lossless rotation (design §5.6): JPEG changes only its EXIF orientation value, never the
 //! compressed image; PNG is rotated pixel for pixel (PNG is lossless, and many apps ignore PNG
-//! orientation tags). HEIC follows with libheif (#18).
+//! orientation tags). HEIC changes only its rotation property (see `heif_rotate`).
 
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
@@ -95,7 +95,7 @@ fn ifd0_orientation(tiff: &[u8]) -> Option<(usize, bool, Orientation)> {
 /// Why a file cannot be rotated losslessly (yet).
 #[derive(Debug)]
 pub enum RotateError {
-    /// JPEG without an EXIF orientation tag, HEIC before #18, RAW, video.
+    /// A JPEG whose EXIF has no orientation tag, an unusual HEIF, RAW, video.
     Unsupported,
     Io(std::io::Error),
     Codec(windows::core::Error),
@@ -121,6 +121,9 @@ pub fn can_rotate(path: &Path) -> bool {
                 || add_jpeg_orientation(&b, Orientation::Normal).is_some()
         }),
         Some("png") => true,
+        Some("heic" | "heif" | "hif") => {
+            std::fs::read(path).is_ok_and(|b| crate::heif_rotate::rotate(&b, 1).is_some())
+        }
         _ => false,
     }
 }
@@ -168,6 +171,14 @@ pub fn rotate(path: &Path, quarter_turns: i32) -> Result<Orientation, RotateErro
         }
         Some("png") => {
             rotate_png(path, turns as u32)?;
+            Ok(Orientation::Normal)
+        }
+        // libheif applies the rotation when decoding, so the photo reads as upright.
+        Some("heic" | "heif" | "hif") => {
+            let bytes = std::fs::read(path)?;
+            let turned =
+                crate::heif_rotate::rotate(&bytes, turns).ok_or(RotateError::Unsupported)?;
+            replace_atomically(path, &turned)?;
             Ok(Orientation::Normal)
         }
         _ => Err(RotateError::Unsupported),
@@ -448,7 +459,7 @@ mod tests {
         assert!(!can_rotate(&path));
         assert!(matches!(rotate(&path, 1), Err(RotateError::Unsupported)));
         assert!(matches!(
-            rotate(&d.0.join("x.heic"), 1),
+            rotate(&d.0.join("clip.mp4"), 1),
             Err(RotateError::Unsupported)
         ));
     }

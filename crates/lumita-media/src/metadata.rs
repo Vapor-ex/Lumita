@@ -221,3 +221,69 @@ mod tests {
         assert_eq!(Info::default().exposure(), None);
     }
 }
+
+/// The date taken (`"YYYY:MM:DD HH:MM:SS"`) from a raw EXIF TIFF block, such as HEIC's: Exif
+/// DateTimeOriginal, else the IFD0 DateTime.
+pub(crate) fn tiff_date_taken(tiff: &[u8]) -> Option<String> {
+    let be = match tiff.get(0..2)? {
+        b"MM" => true,
+        b"II" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(o..o + 2)?.try_into().ok()?;
+        Some(if be {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(o..o + 4)?.try_into().ok()?;
+        Some(if be {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
+    };
+    // (tag → entry offset) in the IFD at `ifd`.
+    let entry = |ifd: usize, tag: u16| -> Option<usize> {
+        let n = usize::from(u16_at(ifd)?);
+        (0..n)
+            .map(|k| ifd + 2 + k * 12)
+            .find(|&e| u16_at(e) == Some(tag))
+    };
+    let ascii = |e: usize| -> Option<String> {
+        let count = u32_at(e + 4)? as usize;
+        if u16_at(e + 2)? != 2 || count < 19 {
+            return None;
+        }
+        let at = u32_at(e + 8)? as usize;
+        let s = std::str::from_utf8(tiff.get(at..at + 19)?).ok()?;
+        (!s.starts_with("0000") && !s.starts_with(' ')).then(|| s.to_string())
+    };
+    let ifd0 = u32_at(4)? as usize;
+    let original = entry(ifd0, 0x8769)
+        .and_then(|e| u32_at(e + 8))
+        .and_then(|exif| entry(exif as usize, 0x9003))
+        .and_then(ascii);
+    original.or_else(|| entry(ifd0, 0x0132).and_then(ascii))
+}
+
+#[cfg(test)]
+mod tiff_date_tests {
+    #[test]
+    fn date_from_exif_ifd() {
+        // Big-endian: IFD0 at 8 with one entry (ExifIFD → 26); Exif IFD with DateTimeOriginal
+        // pointing at the string at 44.
+        let mut t = b"MM\0\x2a\0\0\0\x08".to_vec();
+        t.extend([0, 1, 0x87, 0x69, 0, 4, 0, 0, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0]);
+        t.extend([0, 1, 0x90, 0x03, 0, 2, 0, 0, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0]);
+        t.extend(b"2024:08:03 14:32:05\0");
+        assert_eq!(
+            super::tiff_date_taken(&t).as_deref(),
+            Some("2024:08:03 14:32:05")
+        );
+        assert_eq!(super::tiff_date_taken(b"junk"), None);
+    }
+}

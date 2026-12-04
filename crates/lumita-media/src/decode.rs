@@ -107,7 +107,14 @@ impl Photo {
 
     /// EXIF date taken, `"YYYY:MM:DD HH:MM:SS"` (sorts as text), if the file has one.
     pub fn date_taken(&self) -> Option<String> {
-        self.frame.as_ref().and_then(read_date_taken)
+        match (&self.frame, &self.heif) {
+            (Some(f), _) => read_date_taken(f),
+            (None, Some(h)) => h
+                .file
+                .exif()
+                .and_then(|t| crate::metadata::tiff_date_taken(&t)),
+            _ => None,
+        }
     }
 
     /// Whether the photo carries its own color profile (for example Display P3).
@@ -580,7 +587,6 @@ fn transform_options(o: Orientation) -> WICBitmapTransformOptions {
 
 /// EXIF DateTimeOriginal ("YYYY:MM:DD HH:MM:SS", camera local time), if present.
 fn read_date_taken(frame: &IWICBitmapFrameDecode) -> Option<String> {
-    // (HEIC: EXIF from libheif's metadata block comes with the library index, 0.2.)
     use windows::Win32::System::Variant::VT_LPSTR;
     unsafe {
         let q = frame.GetMetadataQueryReader().ok()?;

@@ -78,6 +78,9 @@ api! {
     heif_image_handle_get_thumbnail: fn(Ptr, u32, *mut Ptr) -> HeifError;
     heif_image_handle_get_raw_color_profile_size: fn(Ptr) -> usize;
     heif_image_handle_get_raw_color_profile: fn(Ptr, *mut c_void) -> HeifError;
+    heif_image_handle_get_list_of_metadata_block_IDs: fn(Ptr, *const c_char, *mut u32, c_int) -> c_int;
+    heif_image_handle_get_metadata_size: fn(Ptr, u32) -> usize;
+    heif_image_handle_get_metadata: fn(Ptr, u32, *mut c_void) -> HeifError;
     heif_decode_image: fn(Ptr, *mut Ptr, c_int, c_int, Ptr) -> HeifError;
     heif_image_get_plane_readonly2: fn(Ptr, c_int, *mut usize) -> *const u8;
     heif_image_get_plane2: fn(Ptr, c_int, *mut usize) -> *mut u8;
@@ -282,6 +285,30 @@ impl HeifFile {
             let img = self.decode_handle(th).ok();
             (self.api.heif_image_handle_release)(th);
             img
+        }
+    }
+
+    /// The EXIF block as a TIFF structure (without HEIF's 4-byte offset prefix), if any.
+    pub fn exif(&self) -> Option<Vec<u8>> {
+        unsafe {
+            let mut id = 0u32;
+            let n = (self.api.heif_image_handle_get_list_of_metadata_block_IDs)(
+                self.handle,
+                c"Exif".as_ptr(),
+                &mut id,
+                1,
+            );
+            if n < 1 {
+                return None;
+            }
+            let size = (self.api.heif_image_handle_get_metadata_size)(self.handle, id);
+            let mut buf = vec![0u8; size];
+            (self.api.heif_image_handle_get_metadata)(self.handle, id, buf.as_mut_ptr() as _)
+                .ok()
+                .ok()?;
+            // The block starts with the offset of the TIFF header after these 4 bytes.
+            let skip = u32::from_be_bytes(buf.get(..4)?.try_into().ok()?) as usize;
+            buf.get(4 + skip..).map(<[u8]>::to_vec)
         }
     }
 

@@ -53,6 +53,76 @@ struct Current {
     settled: bool,
     /// The full-resolution decode was asked for (on the first zoom in) or has arrived.
     full_requested: bool,
+    /// When the photo was taken (else last modified), as Windows formats dates for the user.
+    when: Option<String>,
+}
+
+/// The photo's date taken (EXIF; local time as the camera wrote it), else the file's modified
+/// time in local time, formatted with the user's long date and short time formats.
+fn when_taken(photo: &Photo, path: &Path) -> Option<String> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Globalization::{
+        DATE_LONGDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
+    };
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let st = if let Some(d) = photo.date_taken() {
+        // "YYYY:MM:DD HH:MM:SS"
+        let n = |r: std::ops::Range<usize>| d.get(r)?.parse::<u16>().ok();
+        SYSTEMTIME {
+            wYear: n(0..4)?,
+            wMonth: n(5..7)?,
+            wDay: n(8..10)?,
+            wHour: n(11..13)?,
+            wMinute: n(14..16)?,
+            wSecond: n(17..19)?,
+            ..Default::default()
+        }
+    } else {
+        let t = std::fs::metadata(path).ok()?.modified().ok()?;
+        let unix = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let ticks =
+            (unix.as_secs() + 11_644_473_600) * 10_000_000 + u64::from(unix.subsec_nanos() / 100);
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        unsafe {
+            FileTimeToSystemTime(&ft, &mut utc).ok()?;
+            SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        }
+        local
+    };
+    let mut date = [0u16; 128];
+    let mut time = [0u16; 64];
+    unsafe {
+        let nd = GetDateFormatEx(
+            PCWSTR::null(),
+            DATE_LONGDATE,
+            Some(&st),
+            PCWSTR::null(),
+            Some(&mut date),
+            PCWSTR::null(),
+        );
+        let nt = GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS,
+            Some(&st),
+            PCWSTR::null(),
+            Some(&mut time),
+        );
+        if nd <= 1 {
+            return None;
+        }
+        let date = String::from_utf16_lossy(&date[..nd as usize - 1]);
+        if nt <= 1 {
+            return Some(date);
+        }
+        Some(format!(
+            "{date}  ·  {}",
+            String::from_utf16_lossy(&time[..nt as usize - 1])
+        ))
+    }
 }
 
 pub struct App {
@@ -276,6 +346,7 @@ impl App {
                     sharp: None,
                     settled: false,
                     full_requested: false,
+                    when: None,
                 });
             }
 
@@ -291,6 +362,11 @@ impl App {
 
             app.load_sharp()?;
             timing::mark("sharp_pixels");
+            if let Some(c) = &mut app.current {
+                c.when = when_taken(&c.photo, &c.path);
+            }
+            app.render_overlay()?;
+            app.gfx()?.commit()?;
 
             // From here on, decoding runs on the worker: neighbours and thumbnails.
             let target = hwnd.0 as isize;
@@ -411,7 +487,15 @@ impl App {
     /// and hairline, so the window's extent stays visible over any background.
     fn render_scene(&mut self) -> Result<()> {
         let clear = self.settings.backdrop == Backdrop::Clear;
+        let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         let g = self.gfx()?;
+        // DWM rounds the corners only with a backdrop; in clear mode a photo zoomed edge to edge
+        // would otherwise square them.
+        g.set_corner_radius(if clear && !maximized {
+            layout::RADIUS
+        } else {
+            0.0
+        })?;
         if !clear {
             return g.clear(Layer::Scene);
         }
@@ -475,6 +559,7 @@ impl App {
             .as_ref()
             .is_some_and(|(_, t)| t.elapsed().as_secs_f32() < TOAST_SECS);
         let self_has_photo = self.current.is_some();
+        let when = self.current.as_ref().and_then(|c| c.when.clone());
         let (ww0, wh0) = self
             .gfx
             .as_ref()
@@ -565,6 +650,23 @@ impl App {
                 }
             }
         }
+        // When the photo was taken, in a pill like the toolbar's, at the top.
+        if let Some(when) = &when {
+            let tw = g.text_width(when, 13.0)?;
+            let w = tw + 32.0;
+            let top = layout::PATCH_PAD;
+            let r = rect(
+                ww / 2.0 - w / 2.0,
+                top,
+                ww / 2.0 + w / 2.0,
+                top + layout::BUTTON_H,
+            );
+            // Not over the caption buttons in a narrow window.
+            if r.right < chrome::caption_patch(ww).left - 8.0 {
+                g.fill_round(r, layout::BUTTON_H / 2.0, patch)?;
+                g.text(when, r, 13.0, color(0xffffff, 0.9))?;
+            }
+        }
         // "Deleted · Undo" toast (design §5.7).
         if toast {
             let t = toast_rect(ww);
@@ -626,6 +728,7 @@ impl App {
     /// photo appears at once; otherwise its thumbnail stands in until the worker delivers.
     fn open(&mut self, path: &Path) -> Result<()> {
         let photo = self.codec.open(path)?;
+        let when = when_taken(&photo, path);
         let key = path.to_path_buf();
         let cached = self.sharp_cache.get(&key).cloned();
         let preview = self.thumbs.get(&key).cloned();
@@ -637,6 +740,7 @@ impl App {
             sharp: cached,
             settled: instant,
             full_requested: false,
+            when,
         });
         self.zoom = None;
         self.pan = (0.0, 0.0);
@@ -847,14 +951,15 @@ impl App {
         }
     }
 
-    fn tell(&self, text: &str) {
+    /// OK to go ahead; Cancel or closing the box means no.
+    fn confirm(&self, text: &str) -> bool {
         unsafe {
             MessageBoxW(
                 Some(self.hwnd),
                 &HSTRING::from(text),
                 &HSTRING::from("Lumita"),
-                MB_OK | MB_ICONINFORMATION,
-            );
+                MB_OKCANCEL | MB_ICONINFORMATION,
+            ) == IDOK
         }
     }
 
@@ -875,10 +980,13 @@ impl App {
         if !self.settings.cloud_delete_notice_shown
             && let Some(provider) = delete::cloud_provider(&path)
         {
-            self.tell(&format!(
+            // Shown once; closing it or Cancel keeps the photo (and the notice comes back).
+            if !self.confirm(&format!(
                 "This photo is in a {provider} folder. Deleting it here also deletes it from \
                  {provider} and your other devices.\n\nYou can restore it from the Recycle Bin."
-            ));
+            )) {
+                return Ok(());
+            }
             self.settings.cloud_delete_notice_shown = true;
             if let Some(p) = &self.settings_path {
                 let _ = self.settings.save(p);
