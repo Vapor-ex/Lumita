@@ -1,6 +1,7 @@
 # Design notes
 
 - **[design.md](design.md)**: the full design: principles, experience, lifecycle, rendering, viewer, library model, storage, timeline, formats, smart features, threads, performance budgets, the technology spike, packaging, privacy and roadmap.
+- **[plan.md](plan.md)**: the implementation plan: milestones, code layout, working rules and development environment. Progress lives on the [Lumita roadmap](https://github.com/users/Vapor-ex/projects/1) board.
 
 ## Decision log
 

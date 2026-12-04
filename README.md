@@ -31,7 +31,7 @@ Windows 11 split its Photos app: the familiar app became a single-image *Photo V
 3. **Smart**: search ("dog", "beach"), screenshots, travel, best photo picks
 4. **People**: opt-in, on-device face grouping
 
-Design notes live in [`docs/`](docs).
+Design and plan live in [`docs/`](docs); progress is on the [Lumita roadmap](https://github.com/users/Vapor-ex/projects/1) board.
 
 ## License
 
