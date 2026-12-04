@@ -2,8 +2,6 @@
 //! path to that window with `WM_COPYDATA` and exits. A per-session named mutex decides who is
 //! first, which costs well under a millisecond on the cold-start path.
 
-#![allow(dead_code)] // The receiving side is wired into the window shell in #14.
-
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
