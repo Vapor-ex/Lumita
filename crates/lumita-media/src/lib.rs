@@ -1,1 +1,8 @@
 //! Decoding, color, thumbnails and metadata. No UI (docs/plan.md).
+
+pub mod decode;
+pub mod orientation;
+pub mod tiles;
+
+pub use decode::{Codec, Container, Image, Photo};
+pub use orientation::Orientation;
