@@ -35,6 +35,14 @@ const CLEAR_TINT: f32 = 0.15;
 const WM_APP_SORTED: u32 = WM_APP + 2;
 /// Posted by the video player when the next picture is due.
 const WM_APP_VIDEO: u32 = WM_APP + 3;
+/// Posted by the library when the grid should refresh (scan or index progress).
+const WM_APP_LIBRARY: u32 = WM_APP + 4;
+/// Drives the zoom between a grid tile and the viewer.
+const TIMER_ANIM: usize = 3;
+/// A postponed library refresh.
+const TIMER_LIBRARY: usize = 4;
+/// How long that zoom takes (design: 250-350 ms).
+const ZOOM_SECS: f32 = 0.28;
 /// Filmstrip thumbnails: size requested and memory kept.
 const THUMB_PX: u32 = 160;
 const THUMB_BUDGET: u64 = 64 * 1024 * 1024;
@@ -220,6 +228,21 @@ pub struct App {
     info_open: bool,
     /// Whether the toolbar last showed the video as playing (refreshed when playback stops).
     shown_playing: bool,
+    /// The library (opened at launch from Start, or on first use from the viewer).
+    library: Option<lumita_core::library::Library>,
+    /// Library mode is on screen (design §2).
+    library_mode: bool,
+    lib: crate::library_view::LibraryView,
+    grid_thumbs: crate::library_view::Thumbs,
+    grid_requested: HashMap<i64, u64>,
+    /// The library changed; the grid refreshes at most every half second.
+    lib_refreshed: std::time::Instant,
+    /// The viewer was opened from this grid tile (to return to it).
+    from_tile: Option<usize>,
+    /// The zoom out of a tile into the viewer: where it started, and when.
+    anim: Option<(gfx::Rect, std::time::Instant)>,
+    /// The photo on screen is a favorite: (asset, favorite), looked up once per photo.
+    favorite: Option<(PathBuf, Option<i64>, bool)>,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -297,7 +320,12 @@ impl App {
                 (d.w as f32, d.h as f32)
             });
             let wa = (disp.work_area.w as f32, disp.work_area.h as f32);
-            let (ww, wh) = chrome::initial_window(photo_dip, wa);
+            // Launched from Start: the library gets most of the screen.
+            let (ww, wh) = if path.is_none() {
+                (wa.0 * 0.78, wa.1 * 0.82)
+            } else {
+                chrome::initial_window(photo_dip, wa)
+            };
             let sc = disp.scale as f32;
             let (pw, ph) = ((ww * sc) as i32, (wh * sc) as i32);
             let mut mi = MONITORINFO {
@@ -365,6 +393,15 @@ impl App {
                 scrub: None,
                 info_open: false,
                 shown_playing: false,
+                library: None,
+                library_mode: false,
+                lib: crate::library_view::LibraryView::new(lumita_core::library::Collection::All),
+                grid_thumbs: crate::library_view::Thumbs::new(128 * 1024 * 1024),
+                grid_requested: HashMap::new(),
+                lib_refreshed: std::time::Instant::now(),
+                from_tile: None,
+                anim: None,
+                favorite: None,
                 notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
@@ -495,6 +532,10 @@ impl App {
                     .unwrap_or_else(|_| vec![p.to_path_buf()]);
                 app.open(p)?;
             }
+            // Launched from Start (no photo): the library is home.
+            if path.is_none() {
+                app.enter_library()?;
+            }
             // From here on, moving to a video shows its first frame and waits (design §5.8).
             app.autoplay = false;
             app.request_neighbours_and_thumbs();
@@ -589,13 +630,30 @@ impl App {
         let (w, h) = (d.w as f32, d.h as f32);
         let cx = (area.left + area.right) / 2.0 + self.pan.0;
         let cy = (area.top + area.bottom) / 2.0 + self.pan.1;
-        Some(rect(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0))
+        let r = rect(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
+        // Zooming out of a grid tile: from the tile's square to the photo's place.
+        if let Some((from, start)) = self.anim {
+            let t = (start.elapsed().as_secs_f32() / ZOOM_SECS).min(1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            let mix = |a: f32, b: f32| a + (b - a) * e;
+            return Some(rect(
+                mix(from.left, r.left),
+                mix(from.top, r.top),
+                mix(from.right, r.right),
+                mix(from.bottom, r.bottom),
+            ));
+        }
+        Some(r)
     }
 
     fn render_all(&mut self) -> Result<()> {
         self.render_scene()?;
-        self.render_photo()?;
-        self.render_overlay()?;
+        if self.library_mode {
+            self.render_library()?;
+        } else {
+            self.render_photo()?;
+            self.render_overlay()?;
+        }
         self.gfx()?.commit()
     }
 
@@ -699,6 +757,7 @@ impl App {
         };
         let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
         let muted = self.player.as_ref().is_some_and(|p| p.muted());
+        let favorite = self.current_favorite().1;
         let when = self.current.as_ref().and_then(|c| c.when.clone());
         let (ww0, wh0) = self
             .gfx
@@ -774,6 +833,16 @@ impl App {
                 }
             }
         }
+        // The Library button, top left (design §2).
+        let lb = library_button();
+        g.fill_round(lb, 16.0, patch)?;
+        g.icon(
+            toolbar::GLYPH_LIBRARY,
+            lb,
+            14.0,
+            color(0xffffff, 0.92),
+            false,
+        )?;
         // A video's frame strip: frames edge to edge, a fixed playhead, the time above it.
         if let Some((band, frames, playhead, label)) = &vstrip {
             g.push_clip_round(*band, layout::RADIUS_SMALL)?;
@@ -831,6 +900,7 @@ impl App {
                 let (glyph, mirror) = match a {
                     Action::PlayPause if playing => (toolbar::GLYPH_PAUSE, false),
                     Action::Mute if muted => (toolbar::GLYPH_MUTED, false),
+                    Action::Favorite if favorite => (toolbar::GLYPH_HEART_FILLED, false),
                     _ => toolbar::glyph(a),
                 };
                 g.icon(glyph, r, 16.0, fg, mirror)?;
@@ -1196,6 +1266,7 @@ impl App {
     fn on_decoded(&mut self) -> Result<()> {
         let (mut photo_changed, mut strip_changed, mut fade_in) = (false, false, false);
         let mut start_player = false;
+        let mut grid_changed = false;
         while let Some(outcome) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
             let d = match outcome {
                 Ok(d) => d,
@@ -1233,6 +1304,10 @@ impl App {
                 }
             }
             match d.kind {
+                Kind::Packed { id, .. } => {
+                    self.grid_thumbs.insert(id, gpu, bytes, &[]);
+                    grid_changed = true;
+                }
                 Kind::Thumb(_) => {
                     self.thumbs.insert(d.path.clone(), gpu.clone(), bytes, &[]);
                     strip_changed = true;
@@ -1314,6 +1389,10 @@ impl App {
         if start_player {
             self.start_player(false)?;
         }
+        if grid_changed && self.library_mode {
+            self.render_library()?;
+            self.gfx()?.commit()?;
+        }
         Ok(())
     }
 
@@ -1372,6 +1451,7 @@ impl App {
                 self.immersive = !self.immersive;
                 self.update_controls()
             }
+            Action::Favorite => self.toggle_favorite(),
             Action::PlayPause => self.toggle_play(),
             Action::Mute => self.toggle_mute(),
         }
@@ -1613,7 +1693,8 @@ impl App {
         let idle = self.last_move.elapsed().as_secs_f32();
         let show = toolbar::controls_visible(idle, over, self.immersive)
             || self.undo.is_some()
-            || self.info_open;
+            || self.info_open
+            || self.library_mode;
         if show != self.controls_shown {
             self.controls_shown = show;
             let (a, b) = if show { (0.0, 1.0) } else { (1.0, 0.0) };
@@ -1851,6 +1932,443 @@ impl App {
         Ok(())
     }
 
+    /// Open the library on first use (from Start, or the Library button).
+    fn open_library(&mut self) {
+        if self.library.is_some() {
+            return;
+        }
+        let Some(dir) = lumita_core::library::Library::default_dir() else {
+            return;
+        };
+        let target = self.hwnd.0 as isize;
+        let wake = move || unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_APP_LIBRARY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        };
+        match lumita_core::library::Library::open(&dir, wake) {
+            Ok(l) => {
+                if l.sources().is_empty() {
+                    self.lib.picker = Some(crate::library_view::Picker::new(&[]));
+                }
+                self.library = Some(l);
+            }
+            Err(e) => timing::log(&format!("library: {e}")),
+        }
+    }
+
+    /// Read the grid's contents again (collection, folders, progress).
+    fn refresh_library(&mut self) {
+        let Some(l) = &self.library else { return };
+        self.lib.tiles = l.tiles(&self.lib.collection);
+        self.lib.folders = l.folders();
+        self.lib.sources = l.sources();
+        self.lib.progress = l.progress();
+        self.lib_refreshed = std::time::Instant::now();
+        if let Some(g) = &self.gfx {
+            let (w, h) = g.size_dip();
+            let area = crate::library_view::LibraryView::grid_area(w, h);
+            self.lib.clamp(&area);
+        }
+    }
+
+    /// Show the library; the photo on screen is scrolled into view (design §2).
+    fn enter_library(&mut self) -> Result<()> {
+        self.open_library();
+        if self.library.is_none() {
+            return Ok(());
+        }
+        if let Some(p) = &self.player {
+            p.pause();
+        }
+        self.info_open = false;
+        self.refresh_library();
+        let current = self.current.as_ref().map(|c| c.path.clone());
+        if let (Some(path), Some(g)) = (current, &self.gfx) {
+            let (w, h) = g.size_dip();
+            let area = crate::library_view::LibraryView::grid_area(w, h);
+            let i = match self.from_tile {
+                Some(i) if self.lib.tiles.get(i).is_some_and(|t| t.path == path) => Some(i),
+                _ => self.lib.tiles.iter().position(|t| t.path == path),
+            };
+            if let Some(i) = i {
+                self.lib.reveal(i, &area);
+            }
+        }
+        self.library_mode = true;
+        self.gfx()?.set_opacity(Layer::Sharp, 0.0)?;
+        self.gfx()?.clear(Layer::Sharp)?;
+        self.render_all()
+    }
+
+    /// Open tile `i` in the viewer: the collection becomes the filmstrip, and the photo zooms
+    /// out of its tile.
+    fn open_tile(&mut self, i: usize) -> Result<()> {
+        let Some(tile) = self.lib.tiles.get(i).cloned() else {
+            return Ok(());
+        };
+        let (w, h) = self.gfx()?.size_dip();
+        let area = crate::library_view::LibraryView::grid_area(w, h);
+        let from = self.lib.tile_rect(i, &area);
+        self.files = self.lib.tiles.iter().map(|t| t.path.clone()).collect();
+        self.index = i;
+        self.from_tile = Some(i);
+        self.library_mode = false;
+        self.gfx()?.clear(Layer::Photo)?;
+        // The grid's thumbnail stands in until the photo is decoded.
+        if let Some(t) = self.grid_thumbs.get(&tile.id).cloned() {
+            self.thumbs.insert(tile.path.clone(), t, 256 * 256 * 4, &[]);
+        }
+        self.anim = Some((from, std::time::Instant::now()));
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None);
+        }
+        self.open(&tile.path)
+    }
+
+    /// The library changed (scan or index progress): refresh, at most twice a second.
+    fn on_library_changed(&mut self) -> Result<()> {
+        if !self.library_mode {
+            return Ok(());
+        }
+        if self.lib_refreshed.elapsed() < std::time::Duration::from_millis(500) {
+            // Too soon: refresh when the half second is up (the last change is never lost).
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_LIBRARY, 500, None);
+            }
+            return Ok(());
+        }
+        self.refresh_library();
+        self.render_library()?;
+        self.gfx()?.commit()
+    }
+
+    fn library_click(&mut self, x: f32, y: f32) -> Result<()> {
+        use crate::library_view::{Hit as L, PickerHit};
+        let (w, h) = self.gfx()?.size_dip();
+        match self.lib.hit(x, y, w, h) {
+            Some(L::Tile(i)) => return self.open_tile(i),
+            Some(L::Collection(c)) => {
+                if c != self.lib.collection {
+                    self.lib.collection = c;
+                    self.lib.at_end = true;
+                    self.refresh_library();
+                }
+            }
+            Some(L::Sources) => {
+                let current = self.lib.sources.clone();
+                self.lib.picker = Some(crate::library_view::Picker::new(&current));
+            }
+            Some(L::Picker(PickerHit::Toggle(k))) => {
+                if let Some(p) = &mut self.lib.picker
+                    && let Some(f) = p.folders.get_mut(k)
+                {
+                    f.1 = !f.1;
+                }
+            }
+            Some(L::Picker(PickerHit::Add)) => {
+                if let Some(folder) = pick_folder(self.hwnd)
+                    && let Some(p) = &mut self.lib.picker
+                {
+                    p.folders.push((folder, true));
+                }
+            }
+            Some(L::Picker(PickerHit::Start)) => {
+                if let Some(p) = self.lib.picker.take()
+                    && let Some(l) = &self.library
+                {
+                    let chosen = p.chosen();
+                    if chosen.is_empty() {
+                        self.lib.picker = Some(p);
+                    } else {
+                        l.set_sources(chosen);
+                    }
+                }
+            }
+            None => {}
+        }
+        self.render_library()?;
+        self.gfx()?.commit()
+    }
+
+    fn library_wheel(&mut self, delta: f32, ctrl: bool, x: f32) -> Result<()> {
+        let (w, h) = self.gfx()?.size_dip();
+        let area = crate::library_view::LibraryView::grid_area(w, h);
+        if ctrl {
+            // Ctrl + wheel or a pinch: bigger or smaller tiles.
+            self.lib.zoom(delta < 0.0, &area);
+        } else if x < area.left {
+            self.lib.panel_scroll = (self.lib.panel_scroll - delta).max(0.0);
+        } else {
+            self.lib.scroll_by(-delta * 1.2, &area);
+        }
+        self.render_library()?;
+        self.gfx()?.commit()
+    }
+
+    fn library_key(&mut self, key: VIRTUAL_KEY) -> Result<()> {
+        let (w, h) = self.gfx()?.size_dip();
+        let area = crate::library_view::LibraryView::grid_area(w, h);
+        let page = area.bottom - area.top - 80.0;
+        match key {
+            VK_ESCAPE if self.current.is_some() => {
+                // Back to the photo that was on screen.
+                self.library_mode = false;
+                self.gfx()?.clear(Layer::Photo)?;
+                return self.render_all();
+            }
+            VK_PRIOR => self.lib.scroll_by(-page, &area),
+            VK_NEXT => self.lib.scroll_by(page, &area),
+            VK_HOME => self.lib.scroll_by(-1e9, &area),
+            VK_END => self.lib.scroll_by(1e9, &area),
+            _ => return Ok(()),
+        }
+        self.render_library()?;
+        self.gfx()?.commit()
+    }
+
+    /// Draw library mode: the grid on the photo layer; the panel, month pill, caption buttons
+    /// and first-launch card on the overlay. Thumbnails in and near view are requested.
+    fn render_library(&mut self) -> Result<()> {
+        let (w, h) = self.gfx()?.size_dip();
+        let area = crate::library_view::LibraryView::grid_area(w, h);
+        self.lib.clamp(&area);
+        // Thumbnails to load: on screen and two rows around.
+        if let (Some(wk), Some(l)) = (&self.worker, &self.library) {
+            let generation = wk.generation();
+            for (i, _) in self.lib.visible(&area, 2) {
+                let t = &self.lib.tiles[i];
+                if self.grid_thumbs.contains(&t.id)
+                    || self.grid_requested.get(&t.id) == Some(&generation)
+                {
+                    continue;
+                }
+                if let Some((pack, offset, len)) = t.thumb {
+                    self.grid_requested.insert(t.id, generation);
+                    wk.request(Request {
+                        generation,
+                        path: l.pack_path(pack),
+                        kind: Kind::Packed {
+                            id: t.id,
+                            offset,
+                            len,
+                        },
+                    });
+                }
+            }
+        }
+        let tiles: Vec<(gfx::Rect, Option<GpuPhoto>, gfx::Color, Option<String>)> = self
+            .lib
+            .visible(&area, 0)
+            .into_iter()
+            .map(|(i, r)| {
+                let t = &self.lib.tiles[i];
+                let video = crate::library_view::is_video(t)
+                    .then(|| crate::library_view::short_duration(t.duration.unwrap_or(0.0)));
+                (
+                    r,
+                    self.grid_thumbs.get(&t.id).cloned(),
+                    crate::library_view::placeholder(t),
+                    video,
+                )
+            })
+            .collect();
+        let pill = self
+            .lib
+            .last_scroll
+            .filter(|s| s.elapsed().as_secs_f32() < 1.2)
+            .and_then(|_| {
+                self.lib
+                    .visible(&area, 0)
+                    .first()
+                    .map(|(i, _)| crate::library_view::month_label(self.lib.tiles[*i].taken))
+            });
+        let rows = self.lib.panel_layout(h);
+        let progress = self.lib.progress;
+        let picker = self.lib.picker.as_ref().map(|p| {
+            (
+                crate::library_view::picker_layout(p, w, h),
+                p.folders.clone(),
+            )
+        });
+        let empty = self.lib.tiles.is_empty() && picker.is_none();
+        let hover = self.hover;
+        let frost = self.settings.backdrop == Backdrop::Frost;
+        let g = self.gfx()?;
+        // The grid.
+        g.begin(Layer::Photo)?;
+        g.push_clip_round(area, 0.0)?;
+        for (r, thumb, placeholder, video) in &tiles {
+            match thumb {
+                Some(t) => g.draw_photo(
+                    t,
+                    *r,
+                    0.0,
+                    false,
+                    true,
+                    lumita_render::sizing::Filter::HighQuality,
+                )?,
+                None => g.fill_round(*r, 0.0, *placeholder)?,
+            }
+            if let Some(d) = video {
+                let tr = gfx::rect(
+                    r.right - 52.0,
+                    r.bottom - 22.0,
+                    r.right - 4.0,
+                    r.bottom - 4.0,
+                );
+                g.text(d, tr, 11.0, color(0xffffff, 0.95))?;
+            }
+        }
+        g.pop_clip();
+        g.end(Layer::Photo)?;
+        // Panel, pill, caption buttons, picker.
+        g.begin(Layer::Overlay)?;
+        let patch = if frost {
+            color(0x2b2b2b, 0.35)
+        } else {
+            color(0x202020, 0.78)
+        };
+        draw_caption(g, w, hover, patch)?;
+        let panel = crate::library_view::LibraryView::panel_rect(h);
+        g.fill_round(panel, 12.0, color(0x202020, 0.80))?;
+        g.stroke_round(
+            gfx::rect(
+                panel.left + 0.5,
+                panel.top + 0.5,
+                panel.right - 0.5,
+                panel.bottom - 0.5,
+            ),
+            12.0,
+            color(0xffffff, 0.10),
+            1.0,
+        )?;
+        let white = color(0xffffff, 0.92);
+        let muted = color(0xffffff, 0.55);
+        for (k, (r, (label, count, _, indent), selected)) in rows.iter().enumerate() {
+            if k == 3 {
+                let hr = gfx::rect(r.left + 12.0, r.top - 26.0, r.right, r.top - 4.0);
+                g.text_left("Folders", hr, 11.0, muted, false)?;
+            }
+            if *selected {
+                g.fill_round(*r, 6.0, color(0xffffff, 0.10))?;
+            }
+            let lr = gfx::rect(r.left + 12.0 + indent, r.top, r.right - 44.0, r.bottom);
+            g.text_left(label, lr, 13.0, white, *selected)?;
+            if let Some(n) = count {
+                let nr = gfx::rect(r.right - 48.0, r.top, r.right - 10.0, r.bottom);
+                g.text(&n.to_string(), nr, 11.0, muted)?;
+            }
+        }
+        let status = if progress.total > progress.indexed {
+            format!("Indexing {} of {}", progress.indexed, progress.total)
+        } else if progress.total > 0 {
+            format!("{} items", progress.total)
+        } else {
+            String::new()
+        };
+        let sr = crate::library_view::LibraryView::sources_rect(h);
+        g.text_left(
+            &status,
+            gfx::rect(sr.left, sr.top - 24.0, sr.right, sr.top - 2.0),
+            11.0,
+            muted,
+            false,
+        )?;
+        g.text_left("Photo folders…", sr, 12.0, color(0x60cdff, 0.95), false)?;
+        if let Some(label) = &pill {
+            let tw = g.text_width(label, 13.0)? + 32.0;
+            let cx = (area.left + area.right) / 2.0;
+            let r = gfx::rect(cx - tw / 2.0, 8.0, cx + tw / 2.0, 8.0 + layout::BUTTON_H);
+            g.fill_round(r, layout::BUTTON_H / 2.0, patch)?;
+            g.text(label, r, 13.0, white)?;
+        }
+        if empty {
+            let msg = if progress.scanning || progress.total > progress.indexed {
+                "Finding your photos…"
+            } else {
+                "No photos here yet"
+            };
+            g.text(msg, area, 15.0, muted)?;
+        }
+        if let Some((l, folders)) = &picker {
+            g.fill_round(l.card, 14.0, color(0x262626, 0.97))?;
+            let t = gfx::rect(
+                l.card.left + 24.0,
+                l.card.top + 22.0,
+                l.card.right - 24.0,
+                l.card.top + 50.0,
+            );
+            g.text_left("Where are your photos?", t, 18.0, white, true)?;
+            let s = gfx::rect(t.left, t.bottom + 2.0, t.right, t.bottom + 24.0);
+            g.text_left(
+                "Lumita shows the photos in these folders. Nothing is moved or uploaded.",
+                s,
+                12.0,
+                muted,
+                false,
+            )?;
+            for ((path, on), r) in folders.iter().zip(&l.rows) {
+                let bx = gfx::rect(r.left, r.top + 7.0, r.left + 18.0, r.top + 25.0);
+                if *on {
+                    g.fill_round(bx, 4.0, color(0x60cdff, 1.0))?;
+                    g.icon('\u{E73E}', bx, 11.0, color(0x000000, 0.9), false)?;
+                } else {
+                    g.stroke_round(bx, 4.0, color(0xffffff, 0.6), 1.0)?;
+                }
+                let tr = gfx::rect(r.left + 30.0, r.top, r.right, r.bottom);
+                g.text_left(&path.display().to_string(), tr, 13.0, white, false)?;
+            }
+            g.text_left("Add a folder…", l.add, 13.0, color(0x60cdff, 0.95), false)?;
+            g.fill_round(l.start, 6.0, color(0x60cdff, 1.0))?;
+            g.text("Start", l.start, 13.0, color(0x000000, 0.9))?;
+        }
+        g.end(Layer::Overlay)?;
+        g.set_opacity(Layer::Overlay, 1.0)
+    }
+
+    /// The photo on screen's favorite state: (asset, favorite).
+    fn current_favorite(&mut self) -> (Option<i64>, bool) {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return (None, false);
+        };
+        if let Some((p, id, fav)) = &self.favorite
+            && *p == path
+        {
+            return (*id, *fav);
+        }
+        let id = self.library.as_ref().and_then(|l| l.find(&path));
+        let fav = id.is_some_and(|i| self.library.as_ref().is_some_and(|l| l.is_favorite(i)));
+        self.favorite = Some((path, id, fav));
+        (id, fav)
+    }
+
+    fn toggle_favorite(&mut self) -> Result<()> {
+        self.open_library();
+        self.favorite = None;
+        let (id, fav) = self.current_favorite();
+        let Some(id) = id else {
+            // Not in the library's folders: say so instead of doing nothing.
+            self.notice = Some((
+                "Add this folder in the library to keep favorites".to_string(),
+                std::time::Instant::now(),
+            ));
+            self.render_overlay()?;
+            return self.gfx()?.commit();
+        };
+        if let Some(l) = &self.library {
+            l.set_favorite(id, !fav);
+        }
+        if let Some(f) = &mut self.favorite {
+            f.2 = !fav;
+        }
+        self.render_overlay()?;
+        self.gfx()?.commit()
+    }
+
     fn filmstrip_band(&self) -> Option<gfx::Rect> {
         let (ww, wh) = self.gfx.as_ref()?.size_dip();
         let top = wh - filmstrip::FROM_BOTTOM;
@@ -1859,6 +2377,24 @@ impl App {
     }
 
     fn interactive_areas(&self) -> Vec<gfx::Rect> {
+        if self.library_mode {
+            // Everything below the caption row takes the mouse (the top drags the window).
+            let (ww, wh) = self
+                .gfx
+                .as_ref()
+                .map(|g| g.size_dip())
+                .unwrap_or((0.0, 0.0));
+            return vec![
+                gfx::rect(0.0, 44.0, ww, wh),
+                crate::library_view::LibraryView::panel_rect(wh),
+            ];
+        }
+        let mut lb = vec![library_button()];
+        lb.extend(self.interactive_areas_viewer());
+        lb
+    }
+
+    fn interactive_areas_viewer(&self) -> Vec<gfx::Rect> {
         // The filmstrip takes clicks. A zoomed photo is dragged to pan; at rest, the photo drags
         // the window like the backdrop.
         let mut out: Vec<gfx::Rect> = self.filmstrip_band().into_iter().collect();
@@ -1897,6 +2433,12 @@ impl App {
     }
 
     fn click(&mut self, x: f32, y: f32) -> Result<()> {
+        if self.library_mode {
+            return self.library_click(x, y);
+        }
+        if crate::info::inside(&library_button(), x, y) {
+            return self.enter_library();
+        }
         let (ww, wh) = self
             .gfx
             .as_ref()
@@ -1957,6 +2499,67 @@ impl App {
             .unwrap_or((0.0, 0.0));
         let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         chrome::hit_test(x, y, w, h, maximized, &self.interactive_areas())
+    }
+}
+
+/// The viewer's round Library button, top left (design §2).
+fn library_button() -> gfx::Rect {
+    gfx::rect(12.0, 8.0, 44.0, 40.0)
+}
+
+/// Minimize, maximize and close on their frosted patch (library mode; the viewer draws them in
+/// its overlay).
+fn draw_caption(g: &mut Gfx, ww: f32, hover: Option<Hit>, patch: gfx::Color) -> Result<()> {
+    let buttons = chrome::caption_buttons(ww);
+    g.fill_round(chrome::caption_patch(ww), layout::RADIUS, patch)?;
+    for (b, hit) in buttons
+        .iter()
+        .zip([Hit::Minimize, Hit::Maximize, Hit::Close])
+    {
+        if hover == Some(hit) {
+            let c = if hit == Hit::Close {
+                color(0xc42b1c, 1.0)
+            } else {
+                color(0xffffff, 0.12)
+            };
+            g.fill_round(*b, 6.0, c)?;
+        }
+        let (cx, cy) = ((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0);
+        let fg = color(0xffffff, 0.92);
+        match hit {
+            Hit::Minimize => g.line((cx - 5.0, cy), (cx + 5.0, cy), fg, 1.0)?,
+            Hit::Maximize => {
+                let (l, t, r, b) = (cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0);
+                g.line((l, t), (r, t), fg, 1.0)?;
+                g.line((r, t), (r, b), fg, 1.0)?;
+                g.line((r, b), (l, b), fg, 1.0)?;
+                g.line((l, b), (l, t), fg, 1.0)?;
+            }
+            _ => {
+                g.line((cx - 5.0, cy - 5.0), (cx + 5.0, cy + 5.0), fg, 1.0)?;
+                g.line((cx + 5.0, cy - 5.0), (cx - 5.0, cy + 5.0), fg, 1.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The Windows folder picker.
+fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{
+        FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let d: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;
+        d.Show(Some(owner)).ok()?;
+        let item = d.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(name.0 as *const _));
+        path.map(PathBuf::from)
     }
 }
 
@@ -2163,6 +2766,32 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             }
             done
         }
+        WM_APP_LIBRARY => {
+            app.on_library_changed()?;
+            done
+        }
+        WM_TIMER if wp.0 == TIMER_LIBRARY => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_LIBRARY);
+            }
+            app.lib_refreshed = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            app.on_library_changed()?;
+            done
+        }
+        WM_TIMER if wp.0 == TIMER_ANIM => {
+            let done_anim = app
+                .anim
+                .is_some_and(|(_, s)| s.elapsed().as_secs_f32() >= ZOOM_SECS);
+            if done_anim {
+                app.anim = None;
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                }
+            }
+            app.render_photo()?;
+            app.gfx()?.commit()?;
+            done
+        }
         WM_APP_VIDEO => {
             app.on_video_frame()?;
             done
@@ -2173,6 +2802,13 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
         }
         WM_APP_DECODED => {
             app.on_decoded()?;
+            done
+        }
+        WM_MOUSEWHEEL if app.library_mode => {
+            let delta = f32::from(((wp.0 >> 16) & 0xffff) as i16);
+            let ctrl = wp.0 & 0x8 != 0;
+            let (x, _) = dip_from_lparam(hwnd, lp, true);
+            app.library_wheel(delta, ctrl, x)?;
             done
         }
         WM_MOUSEWHEEL => {
@@ -2213,6 +2849,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             app.toggle_info()?;
             done
         }
+        WM_KEYDOWN if app.library_mode => {
+            app.library_key(VIRTUAL_KEY(wp.0 as u16))?;
+            done
+        }
         WM_KEYDOWN => {
             match VIRTUAL_KEY(wp.0 as u16) {
                 VK_ESCAPE if app.info_open => app.toggle_info()?,
@@ -2231,6 +2871,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 }
                 VK_DELETE => app.act(Action::Delete)?,
                 VK_I => app.act(Action::Immersive)?,
+                VK_L => app.enter_library()?,
                 VK_SPACE => app.toggle_play()?,
                 VK_M => app.toggle_mute()?,
                 VK_Z if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => app.undo_delete()?,

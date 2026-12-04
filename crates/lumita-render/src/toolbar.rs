@@ -12,18 +12,21 @@ pub enum Action {
     /// Videos: play or pause, and sound on or off (in place of the rotate buttons).
     PlayPause,
     Mute,
+    /// Mark the photo as a favorite (or not).
+    Favorite,
 }
 
-pub const ACTIONS: [Action; 5] = [
+pub const ACTIONS: [Action; 6] = [
     Action::RotateLeft,
     Action::RotateRight,
+    Action::Favorite,
     Action::Delete,
     Action::Info,
     Action::Immersive,
 ];
 
 /// The toolbar's buttons: for a video, play/pause and mute replace rotate (design §5.8).
-pub fn actions(video: bool) -> [Action; 5] {
+pub fn actions(video: bool) -> [Action; 6] {
     let mut a = ACTIONS;
     if video {
         a[0] = Action::PlayPause;
@@ -37,6 +40,11 @@ pub const GLYPH_PLAY: char = '\u{E768}';
 pub const GLYPH_PAUSE: char = '\u{E769}';
 pub const GLYPH_SOUND: char = '\u{E767}';
 pub const GLYPH_MUTED: char = '\u{E74F}';
+/// Favorite: outline and filled heart.
+pub const GLYPH_HEART: char = '\u{EB51}';
+pub const GLYPH_HEART_FILLED: char = '\u{EB52}';
+/// The viewer's Library button.
+pub const GLYPH_LIBRARY: char = '\u{E8A9}';
 
 /// Button size and the toolbar's distance from the window bottom (DIP).
 pub const BUTTON: f32 = 40.0;
@@ -55,6 +63,7 @@ pub fn glyph(a: Action) -> (char, bool) {
         Action::Immersive => ('\u{E740}', false),
         Action::PlayPause => (GLYPH_PLAY, false),
         Action::Mute => (GLYPH_SOUND, false),
+        Action::Favorite => (GLYPH_HEART, false),
     }
 }
 
@@ -104,7 +113,7 @@ pub fn bar(width: f32, height: f32) -> Rect {
 }
 
 /// Each button's rectangle (DIP).
-pub fn buttons(width: f32, height: f32, video: bool) -> [(Action, Rect); 5] {
+pub fn buttons(width: f32, height: f32, video: bool) -> [(Action, Rect); 6] {
     let b = bar(width, height);
     let actions = actions(video);
     std::array::from_fn(|k| {

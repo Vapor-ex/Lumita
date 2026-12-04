@@ -10,6 +10,7 @@
 mod app;
 mod info;
 mod instance;
+mod library_view;
 mod timing;
 mod worker;
 
