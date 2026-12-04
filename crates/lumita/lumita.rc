@@ -1,0 +1,3 @@
+// Windows resources for Lumita.exe: the app icon (the first icon is the one Explorer, the
+// taskbar, Open with and Settings show).
+1 ICON "../../assets/icon/lumita.ico"

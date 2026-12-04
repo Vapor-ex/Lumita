@@ -37,3 +37,6 @@ workspace = true
 [[bin]]
 name = "Lumita"
 path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3.0.12"

@@ -34,6 +34,7 @@ UninstallDisplayName=Lumita Photos
 CloseApplications=yes
 RestartApplications=no
 LicenseFile=..\LICENSE
+SetupIconFile=..\assets\icon\lumita.ico
 
 [Files]
 Source: "{#SourceDir}\Lumita.exe"; DestDir: "{app}"; Flags: ignoreversion
