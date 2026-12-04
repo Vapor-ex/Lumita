@@ -1,10 +1,16 @@
 version: 2
 updates:
-  # Add the cargo ecosystem here once Cargo.toml exists.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     groups:
       actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
         patterns: ["*"]

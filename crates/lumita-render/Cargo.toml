@@ -1,0 +1,13 @@
+[package]
+name = "lumita-render"
+description = "Window shell, Direct3D/Direct2D/DirectComposition, viewer and grid drawing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

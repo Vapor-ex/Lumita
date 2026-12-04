@@ -1,0 +1,17 @@
+[package]
+name = "lumita"
+description = "Lumita Photos: a calm, local photo viewer and library for Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "Lumita"
+path = "src/main.rs"
