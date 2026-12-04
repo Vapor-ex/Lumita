@@ -39,7 +39,9 @@ const THUMB_BUDGET: u64 = 64 * 1024 * 1024;
 const TIMER_SETTLE: usize = 1;
 const TIMER_IDLE: usize = 2;
 /// How long the "Deleted" toast offers Undo.
-const TOAST_SECS: f32 = 6.0;
+/// How long the Undo toast (and Ctrl+Z) stays after a delete; the same for local and cloud
+/// folders (the user asked for 10–30 s).
+const TOAST_SECS: f32 = 15.0;
 /// Cross-fade from the embedded preview to the sharp photo (design §5.2).
 const CROSS_FADE: f64 = 0.15;
 
@@ -154,7 +156,12 @@ pub struct App {
     controls_shown: bool,
     immersive: bool,
     /// The last delete, for Undo (toast or Ctrl+Z), and when it happened.
-    undo: Option<(Vec<lumita_core::delete::Deleted>, std::time::Instant)>,
+    /// What the last delete removed, when, and the cloud it was deleted from (named in the toast).
+    undo: Option<(
+        Vec<lumita_core::delete::Deleted>,
+        std::time::Instant,
+        Option<String>,
+    )>,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -557,7 +564,11 @@ impl App {
         let toast = self
             .undo
             .as_ref()
-            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() < TOAST_SECS);
+            .is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() < TOAST_SECS);
+        let toast_text = match self.undo.as_ref().and_then(|(_, _, c)| c.as_deref()) {
+            Some(cloud) => format!("Deleted from {cloud}  ·  Undo"),
+            None => "Deleted  ·  Undo".to_string(),
+        };
         let self_has_photo = self.current.is_some();
         let when = self.current.as_ref().and_then(|c| c.when.clone());
         let (ww0, wh0) = self
@@ -651,7 +662,8 @@ impl App {
             }
         }
         // When the photo was taken, in a pill like the toolbar's, at the top.
-        if let Some(when) = &when {
+        // (The Undo toast takes its place while it shows.)
+        if let Some(when) = when.as_ref().filter(|_| !toast) {
             let tw = g.text_width(when, 13.0)?;
             let w = tw + 32.0;
             let top = layout::PATCH_PAD;
@@ -671,7 +683,7 @@ impl App {
         if toast {
             let t = toast_rect(ww);
             g.fill_round(t, 18.0, color(0x202020, 0.88))?;
-            g.text("Deleted  ·  Undo", t, 14.0, color(0xffffff, 0.95))?;
+            g.text(&toast_text, t, 14.0, color(0xffffff, 0.95))?;
         }
         g.end(Layer::Overlay)
     }
@@ -977,8 +989,10 @@ impl App {
         {
             return Ok(());
         }
+        // Looked up before deleting: it needs the file to exist.
+        let cloud = delete::cloud_provider(&path);
         if !self.settings.cloud_delete_notice_shown
-            && let Some(provider) = delete::cloud_provider(&path)
+            && let Some(provider) = cloud.as_deref()
         {
             // Shown once; closing it or Cancel keeps the photo (and the notice comes back).
             if !self.confirm(&format!(
@@ -1005,7 +1019,7 @@ impl App {
             self.thumbs.remove(p);
         }
         self.files.retain(|f| !paths.contains(f));
-        self.undo = Some((result.deleted, std::time::Instant::now()));
+        self.undo = Some((result.deleted, std::time::Instant::now(), cloud));
         if self.files.is_empty() {
             self.current = None;
             return self.render_all();
@@ -1017,7 +1031,7 @@ impl App {
     }
 
     fn undo_delete(&mut self) -> Result<()> {
-        let Some((deleted, _)) = self.undo.take() else {
+        let Some((deleted, ..)) = self.undo.take() else {
             return Ok(());
         };
         lumita_core::delete::undo(&deleted, Some(self.hwnd))?;
@@ -1092,7 +1106,7 @@ impl App {
         if self
             .undo
             .as_ref()
-            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= TOAST_SECS)
+            .is_some_and(|(_, t, _)| t.elapsed().as_secs_f32() >= TOAST_SECS)
         {
             self.undo = None;
             self.render_overlay()?;
@@ -1540,5 +1554,5 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
 
 /// The "Deleted · Undo" toast, top center (DIP).
 fn toast_rect(width: f32) -> gfx::Rect {
-    gfx::rect(width / 2.0 - 110.0, 16.0, width / 2.0 + 110.0, 52.0)
+    gfx::rect(width / 2.0 - 140.0, 8.0, width / 2.0 + 140.0, 44.0)
 }
