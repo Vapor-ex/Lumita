@@ -28,6 +28,8 @@ use crate::{instance, timing};
 
 /// Posted by the decode worker when results are waiting.
 const WM_APP_DECODED: u32 = WM_APP + 1;
+/// Posted when the folder has been sorted by date taken.
+const WM_APP_SORTED: u32 = WM_APP + 2;
 /// Filmstrip thumbnails: size requested and memory kept.
 const THUMB_PX: u32 = 160;
 const THUMB_BUDGET: u64 = 64 * 1024 * 1024;
@@ -72,6 +74,8 @@ pub struct App {
     thumbs: Budget<PathBuf, GpuPhoto>,
     /// Thumbnails already requested, so scrolling doesn't ask twice.
     thumbs_requested: HashMap<PathBuf, ()>,
+    /// The filmstrip in date-taken order, delivered by a background pass (design §5.3).
+    sorted: std::sync::Arc<std::sync::Mutex<Option<Vec<PathBuf>>>>,
     last_move: std::time::Instant,
     controls_shown: bool,
     immersive: bool,
@@ -185,6 +189,7 @@ impl App {
                 sharp_cache: Budget::new(filmstrip::BUDGET_BYTES),
                 thumbs: Budget::new(THUMB_BUDGET),
                 thumbs_requested: HashMap::new(),
+                sorted: Default::default(),
                 last_move: std::time::Instant::now(),
                 controls_shown: true,
                 immersive: false,
@@ -296,6 +301,7 @@ impl App {
                 w.set_display_profile(display::color_profile(monitor));
             }
             app.request_neighbours_and_thumbs();
+            app.sort_by_date();
             SetTimer(Some(hwnd), TIMER_IDLE, 250, None);
             Ok(app)
         }
@@ -763,6 +769,7 @@ impl App {
                 self.index = i;
             }
             self.open(&p)?;
+            self.sort_by_date();
         }
         unsafe {
             if IsIconic(self.hwnd).as_bool() {
@@ -894,7 +901,60 @@ impl App {
             self.files = files;
             self.index = i;
         }
-        self.open(&first)
+        self.open(&first)?;
+        self.sort_by_date();
+        Ok(())
+    }
+
+    /// Read every file's date taken in the background and re-order the filmstrip by it (then by
+    /// name). The folder shows in name order meanwhile; the current photo stays put.
+    fn sort_by_date(&self) {
+        if self.files.len() < 2 {
+            return;
+        }
+        let mut files = self.files.clone();
+        let slot = self.sorted.clone();
+        let target = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let Ok(codec) = lumita_media::Codec::new() else {
+                return;
+            };
+            lumita_core::folder::sort_by_date(&mut files, 0, |p| {
+                codec.open(p).ok().and_then(|ph| ph.date_taken())
+            });
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(files);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_SORTED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    /// Take the date order if it is still for the folder on screen.
+    fn on_sorted(&mut self) -> Result<()> {
+        let Some(sorted) = self.sorted.lock().ok().and_then(|mut s| s.take()) else {
+            return Ok(());
+        };
+        let same_folder =
+            sorted.len() == self.files.len() && sorted.iter().all(|p| self.files.contains(p));
+        if !same_folder || sorted == self.files {
+            return Ok(());
+        }
+        let current = self.files.get(self.index).cloned();
+        self.files = sorted;
+        if let Some(i) = current.and_then(|c| self.files.iter().position(|p| *p == c)) {
+            self.index = i;
+        }
+        self.render_overlay()?;
+        self.gfx()?.commit()?;
+        self.request_neighbours_and_thumbs();
+        Ok(())
     }
 
     fn pointer_moved(&mut self) -> Result<()> {
@@ -1253,6 +1313,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 let (x, y) = dip_from_lparam(hwnd, lp, false);
                 app.click(x, y)?;
             }
+            done
+        }
+        WM_APP_SORTED => {
+            app.on_sorted()?;
             done
         }
         WM_APP_DECODED => {
