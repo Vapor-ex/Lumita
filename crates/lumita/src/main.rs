@@ -2,7 +2,8 @@
 //!
 //! `Lumita.exe [photo] [--bench-start]`: `--bench-start` (or `LUMITA_TIMING=1`) logs the
 //! cold-start timeline to `%TEMP%\Lumita\log.txt`; `--bench-start` also closes after the sharp
-//! photo is shown (performance checks, #28).
+//! photo is shown (performance checks, #28). `--register` / `--unregister` add or remove the
+//! per-user file-type registration (run by the installer, #27).
 
 #![windows_subsystem = "windows"]
 
@@ -13,6 +14,7 @@ mod timing;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -24,6 +26,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 fn main() -> windows::core::Result<()> {
     timing::mark("main");
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|a| a == "--register") {
+        let exe = std::env::current_exe().map_err(|_| windows::core::Error::from(E_FAIL))?;
+        return lumita_core::register::register(&exe, &lumita_core::register::Hive::user());
+    }
+    if args.iter().any(|a| a == "--unregister") {
+        return lumita_core::register::unregister(&lumita_core::register::Hive::user());
+    }
     let bench = args.iter().any(|a| a == "--bench-start");
     let path = args
         .iter()
