@@ -13,6 +13,7 @@ use lumita_render::filmstrip::{self, Budget};
 use lumita_render::gfx::{self, Gfx, GpuPhoto, Layer, Parts, color, rect};
 use lumita_render::sizing::{Display, Rules, Size, Sizing};
 use lumita_render::toolbar::{self, Action, Nav};
+use lumita_render::videostrip;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -48,6 +49,18 @@ const TOAST_SECS: f32 = 15.0;
 const NOTICE_SECS: f32 = 6.0;
 /// Cross-fade from the embedded preview to the sharp photo (design §5.2).
 const CROSS_FADE: f64 = 0.15;
+
+/// Dragging the video's frame strip (design §5.8).
+struct Scrubbing {
+    /// Where the drag started (x, DIP) and the video position then.
+    start_x: f32,
+    start_pos: f64,
+    was_playing: bool,
+    /// The pointer moved far enough to be a drag rather than a click.
+    moved: bool,
+    /// The position shown now.
+    at: f64,
+}
 
 /// The photo on screen.
 struct Current {
@@ -197,6 +210,10 @@ pub struct App {
     player: Option<lumita_media::player::Player>,
     /// The next `open` comes from a double-click: a video starts playing.
     autoplay: bool,
+    /// The video's frame strip: one picture per tile, as the worker delivers them (#71, #72).
+    strip_frames: Vec<Option<GpuPhoto>>,
+    /// Dragging the frame strip (scrubbing), if under way.
+    scrub: Option<Scrubbing>,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -331,6 +348,8 @@ impl App {
                 undo_strip: None,
                 player: None,
                 autoplay: true,
+                strip_frames: Vec::new(),
+                scrub: None,
                 notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
@@ -661,11 +680,36 @@ impl App {
             .as_ref()
             .map(|g| g.size_dip())
             .unwrap_or((0.0, 0.0));
-        let strip: Vec<(usize, gfx::Rect, Option<GpuPhoto>)> =
-            filmstrip::layout(n, index as f32, ww0, wh0 - filmstrip::FROM_BOTTOM)
-                .into_iter()
-                .map(|(i, r)| (i, r, self.thumbs.get(&self.files[i]).cloned()))
+        let top = wh0 - filmstrip::FROM_BOTTOM;
+        // A video's filmstrip is its frame strip, with the neighbours attached (design §5.8).
+        let vstrip = self.strip_state().map(|(duration, position)| {
+            let l = videostrip::layout(n, index, duration, position, ww0, top);
+            let count = self.strip_frames.len().max(1);
+            let poster = self
+                .current
+                .as_ref()
+                .and_then(|c| self.thumbs.get(&c.path).cloned());
+            let frames: Vec<(gfx::Rect, Option<GpuPhoto>)> = l
+                .frames
+                .iter()
+                .map(|(t, r)| {
+                    let i = ((t / duration.max(1e-9)) * count as f64 - 0.5).round() as usize;
+                    let pic = self.strip_frames.get(i).cloned().flatten();
+                    (*r, pic.or_else(|| poster.clone()))
+                })
                 .collect();
+            let label = videostrip::time_label(position, duration);
+            (l.strip, frames, l.playhead, label)
+        });
+        let strip: Vec<(usize, gfx::Rect, Option<GpuPhoto>)> = match self.strip_state() {
+            Some((duration, position)) => {
+                videostrip::layout(n, index, duration, position, ww0, top).neighbours
+            }
+            None => filmstrip::layout(n, index as f32, ww0, top),
+        }
+        .into_iter()
+        .map(|(i, r)| (i, r, self.thumbs.get(&self.files[i]).cloned()))
+        .collect();
         let g = self.gfx()?;
         let (ww, _) = g.size_dip();
         let buttons = chrome::caption_buttons(ww);
@@ -705,8 +749,36 @@ impl App {
                 }
             }
         }
+        // A video's frame strip: frames edge to edge, a fixed playhead, the time above it.
+        if let Some((band, frames, playhead, label)) = &vstrip {
+            g.push_clip_round(*band, layout::RADIUS_SMALL)?;
+            for (r, pic) in frames {
+                match pic {
+                    Some(t) => g.draw_photo(
+                        t,
+                        *r,
+                        0.0,
+                        false,
+                        true,
+                        lumita_render::sizing::Filter::HighQuality,
+                    )?,
+                    None => g.fill_round(*r, 0.0, color(0x3a3a3a, 0.9))?,
+                }
+            }
+            g.pop_clip();
+            let (t, b) = (band.top - 4.0, band.bottom + 4.0);
+            g.fill_round(
+                gfx::rect(playhead - 1.5, t, playhead + 1.5, b),
+                1.5,
+                color(0xffffff, 0.95),
+            )?;
+            let tw = g.text_width(label, 12.0)? + 16.0;
+            let pill = gfx::rect(playhead - tw / 2.0, t - 18.0, playhead + tw / 2.0, t - 2.0);
+            g.fill_round(pill, 8.0, color(0x202020, 0.75))?;
+            g.text(label, pill, 12.0, color(0xffffff, 0.95))?;
+        }
         // Filmstrip (design §5.3): the current photo ringed; placeholders until thumbnails land.
-        if n > 1 {
+        if n > 1 || vstrip.is_some() {
             for (i, r, thumb) in &strip {
                 if *i == index {
                     let ring = gfx::rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0);
@@ -835,6 +907,8 @@ impl App {
     fn open(&mut self, path: &Path) -> Result<()> {
         // Leaving a video stops it.
         self.player = None;
+        self.strip_frames.clear();
+        self.scrub = None;
         let autoplay = std::mem::take(&mut self.autoplay);
         let key = path.to_path_buf();
         let cached = self.sharp_cache.get(&key).cloned();
@@ -927,6 +1001,19 @@ impl App {
                 if play {
                     p.play();
                 }
+                // The frame strip's pictures (keyframes, so they come quickly).
+                let tiles = videostrip::tiles(p.info().duration);
+                self.strip_frames = vec![None; tiles];
+                if let Some(w) = &self.worker {
+                    w.request(Request {
+                        generation: w.generation(),
+                        path: path.clone(),
+                        kind: Kind::Strip {
+                            tiles,
+                            px: THUMB_PX,
+                        },
+                    });
+                }
                 self.player = Some(p);
                 self.render_overlay()?;
             }
@@ -962,6 +1049,10 @@ impl App {
             self.gfx()?.set_opacity(Layer::Sharp, 1.0)?;
         }
         self.render_photo()?;
+        // The frame strip slides under the playhead (only while the controls show).
+        if self.controls_shown {
+            self.render_overlay()?;
+        }
         self.gfx()?.commit()
     }
 
@@ -1103,8 +1194,14 @@ impl App {
                         photo_changed = true;
                     }
                 }
-                // Drawn by the video frame strip (#71), with playback.
-                Kind::Strip { .. } | Kind::StripFrame { .. } => {}
+                // One picture of the video's frame strip.
+                Kind::StripFrame { i, of, .. } => {
+                    if is_current && self.strip_frames.len() == of && i < of {
+                        self.strip_frames[i] = Some(gpu);
+                        strip_changed = true;
+                    }
+                }
+                Kind::Strip { .. } => {}
                 Kind::Screen(..) => {
                     let keep: Vec<PathBuf> =
                         filmstrip::prefetch_order(self.index, self.files.len())
@@ -1562,10 +1659,125 @@ impl App {
         Ok(())
     }
 
+    /// The video's duration and the position its frame strip shows, while a video is current.
+    fn strip_state(&self) -> Option<(f64, f64)> {
+        let p = self.player.as_ref()?;
+        let duration = p.info().duration;
+        let position = match &self.scrub {
+            Some(s) if s.moved => s.at,
+            _ => p.position(),
+        };
+        (duration > 0.0).then_some((duration, position.clamp(0.0, duration)))
+    }
+
+    /// Whether `(x, y)` is on the filmstrip while a video's frame strip shows.
+    fn on_video_strip(&self, y: f32) -> bool {
+        self.strip_state().is_some()
+            && self
+                .gfx
+                .as_ref()
+                .map(|g| g.size_dip().1 - filmstrip::FROM_BOTTOM)
+                .is_some_and(|top| y >= top - 6.0 && y < top + filmstrip::THUMB + 6.0)
+    }
+
+    fn scrub_start(&mut self, x: f32) {
+        let Some(p) = &self.player else { return };
+        let pos = p.position();
+        self.scrub = Some(Scrubbing {
+            start_x: x,
+            start_pos: pos,
+            was_playing: p.is_playing(),
+            moved: false,
+            at: pos,
+        });
+    }
+
+    /// Dragging the strip: the video follows (nearest keyframe while moving).
+    fn scrub_move(&mut self, x: f32) -> Result<()> {
+        let (Some(s), Some(p)) = (&mut self.scrub, &self.player) else {
+            return Ok(());
+        };
+        let dx = x - s.start_x;
+        if !s.moved && dx.abs() < 4.0 {
+            return Ok(());
+        }
+        if !s.moved {
+            s.moved = true;
+            p.pause();
+        }
+        match videostrip::scrub(s.start_pos, dx, p.info().duration) {
+            videostrip::Scrub::Seek(t) => {
+                if (t - s.at).abs() > 0.02 {
+                    s.at = t;
+                    p.seek(t, false);
+                }
+                self.render_overlay()?;
+                self.gfx()?.commit()
+            }
+            to @ (videostrip::Scrub::Previous | videostrip::Scrub::Next) => {
+                self.scrub = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.step(if to == videostrip::Scrub::Next { 1 } else { -1 })
+            }
+        }
+    }
+
+    /// The drag ends: the exact frame, and playback resumes if it was playing. A click without a
+    /// drag goes to the frame or the neighbour under the pointer.
+    fn scrub_end(&mut self, x: f32, y: f32) -> Result<()> {
+        let Some(s) = self.scrub.take() else {
+            return Ok(());
+        };
+        let Some(p) = &self.player else { return Ok(()) };
+        if s.moved {
+            p.seek(s.at, true);
+            if s.was_playing {
+                p.play();
+            }
+            self.render_overlay()?;
+            return self.gfx()?.commit();
+        }
+        let (ww, wh) = self
+            .gfx
+            .as_ref()
+            .map(|g| g.size_dip())
+            .unwrap_or((0.0, 0.0));
+        let Some((duration, position)) = self.strip_state() else {
+            return Ok(());
+        };
+        let l = videostrip::layout(
+            self.files.len(),
+            self.index,
+            duration,
+            position,
+            ww,
+            wh - filmstrip::FROM_BOTTOM,
+        );
+        let inside = |r: &gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        if let Some((i, _)) = l.neighbours.iter().find(|(_, r)| inside(r)) {
+            self.index = *i;
+            let path = self.files[*i].clone();
+            return self.open(&path);
+        }
+        if inside(&l.strip) {
+            let t = position
+                + f64::from(x - l.playhead) * duration / f64::from(l.strip.right - l.strip.left);
+            if let Some(p) = &self.player {
+                p.seek(t.clamp(0.0, duration), true);
+            }
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
+        Ok(())
+    }
+
     fn filmstrip_band(&self) -> Option<gfx::Rect> {
         let (ww, wh) = self.gfx.as_ref()?.size_dip();
         let top = wh - filmstrip::FROM_BOTTOM;
-        (self.files.len() > 1).then(|| gfx::rect(0.0, top, ww, top + filmstrip::THUMB))
+        (self.files.len() > 1 || self.player.is_some())
+            .then(|| gfx::rect(0.0, top, ww, top + filmstrip::THUMB))
     }
 
     fn interactive_areas(&self) -> Vec<gfx::Rect> {
@@ -1618,7 +1830,8 @@ impl App {
             return self.undo_delete();
         }
         let top = wh - filmstrip::FROM_BOTTOM;
-        if let Some(i) = filmstrip::hit(self.files.len(), self.index as f32, ww, top, x, y)
+        if self.strip_state().is_none()
+            && let Some(i) = filmstrip::hit(self.files.len(), self.index as f32, ww, top, x, y)
             && i != self.index
         {
             self.index = i;
@@ -1819,18 +2032,31 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 app.render_photo()?;
                 app.gfx()?.commit()?;
             }
+            if app.scrub.is_some() {
+                let (x, _) = dip_from_lparam(hwnd, lp, false);
+                app.scrub_move(x)?;
+            }
             done
         }
         WM_LBUTTONDOWN => {
             let (x, y) = dip_from_lparam(hwnd, lp, false);
-            if app.zoom.is_some() && !app.over_control(x, y) {
+            if app.on_video_strip(y) {
+                app.scrub_start(x);
+                unsafe { SetCapture(hwnd) };
+            } else if app.zoom.is_some() && !app.over_control(x, y) {
                 app.drag = Some((dip_from_lparam(hwnd, lp, false), app.pan));
                 unsafe { SetCapture(hwnd) };
             }
             done
         }
         WM_LBUTTONUP => {
-            if app.drag.take().is_some() {
+            if app.scrub.is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let (x, y) = dip_from_lparam(hwnd, lp, false);
+                app.scrub_end(x, y)?;
+            } else if app.drag.take().is_some() {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -1858,7 +2084,17 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             let ctrl = wp.0 & 0x8 != 0; // MK_CONTROL
             // Touchpads scroll in small steps; mouse wheels in whole notches (120).
             let smooth = delta % 120 != 0;
-            if !ctrl && smooth && app.zoom.is_some() {
+            let (_, py) = dip_from_lparam(hwnd, lp, true);
+            if !ctrl
+                && app.on_video_strip(py)
+                && let (Some(p), Some((duration, position))) = (&app.player, app.strip_state())
+            {
+                // One notch: one tile of the strip.
+                let per_tile = duration / videostrip::tiles(duration) as f64;
+                p.seek(position - f64::from(delta) / 120.0 * per_tile, true);
+                app.render_overlay()?;
+                app.gfx()?.commit()?;
+            } else if !ctrl && smooth && app.zoom.is_some() {
                 app.pan_by(0.0, f32::from(delta) / 2.0)?;
             } else {
                 let at = dip_from_lparam(hwnd, lp, true);

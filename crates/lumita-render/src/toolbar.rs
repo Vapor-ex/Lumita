@@ -40,7 +40,7 @@ pub const GLYPH_MUTED: char = '\u{E74F}';
 
 /// Button size and the toolbar's distance from the window bottom (DIP).
 pub const BUTTON: f32 = 40.0;
-pub const FROM_BOTTOM: f32 = 132.0;
+pub const FROM_BOTTOM: f32 = 138.0;
 /// Controls fade out after this long without pointer movement.
 pub const IDLE_SECS: f32 = 2.0;
 
