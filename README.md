@@ -11,7 +11,23 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569" alt="MIT license"></a>
 </p>
 
-> **Status: design phase.** Nothing to install yet. Follow along, or open an issue with what you miss from the old Windows Photos app.
+> **Status: 0.1, the viewer.** Double-click any photo or video and Lumita opens it. The library comes next. Open an issue with what you miss from the old Windows Photos app.
+
+## Install
+
+Download **`Lumita-0.1.0-setup-x64.exe`** from [Releases](https://github.com/Vapor-ex/Lumita/releases) and run it. It installs for your account only (no administrator rights) and never starts with Windows; at the end it opens Settings so you can choose Lumita for photos and videos. Or take the portable zip and run `Lumita.exe` from anywhere.
+
+Windows 11 (64-bit) is required. The installer is not code-signed yet, so SmartScreen may warn: choose **More info → Run anyway**, or check the download first with `gh attestation verify` (see the release notes).
+
+What 0.1 does:
+
+- **Opens in a blink**: a borderless, frosted window with the photo, a filmstrip of the folder sorted by date taken, and controls that fade away.
+- **HEIC and Display P3** from iPhones without Microsoft's extensions, RAW previews, PNG, GIF, WebP, TIFF and more.
+- **Video** with GPU decoding and sound; the filmstrip unfolds into a frame strip you drag to scrub.
+- **Zoom** to full resolution with the wheel or a pinch; swipe between photos on a touchpad.
+- **Rotate losslessly** (JPEG, PNG and HEIC: only the orientation changes), **delete to the Recycle Bin** with Undo.
+- **Info panel**: when, camera, exposure, size, location, Show in folder.
+- **iCloud and OneDrive folders**: files that are not on this PC show their thumbnails without downloading.
 
 ## Why
 
@@ -28,7 +44,7 @@ Windows 11 split its Photos app: the familiar app became a single-image *Photo V
 
 ## Roadmap
 
-1. **Viewer**: borderless, instant, filmstrip, zoom, video, HEIC, set as default
+1. **Viewer** (0.1, released): borderless, instant, filmstrip, zoom, video, HEIC, set as default
 2. **Library**: folders, years / months / all photos, albums, favorites, pins, recents
 3. **Smart**: search ("dog", "beach"), screenshots, travel, best photo picks
 4. **People**: opt-in, on-device face grouping
