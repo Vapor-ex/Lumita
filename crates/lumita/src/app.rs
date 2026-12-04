@@ -218,6 +218,8 @@ pub struct App {
     scrub: Option<Scrubbing>,
     /// The info panel is open (design §5.5); it stays open from photo to photo.
     info_open: bool,
+    /// Whether the toolbar last showed the video as playing (refreshed when playback stops).
+    shown_playing: bool,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -274,6 +276,13 @@ impl App {
             .as_deref()
             .filter(|p| !is_video(p) && !lumita_media::shell::is_cloud_only(p))
             .and_then(|p| codec.open(p).ok());
+        // A video's size comes from its header (FFmpeg loads here: videos are not the cold-start
+        // case photos are), so its window opens at the right size.
+        let video_size = path
+            .as_deref()
+            .filter(|p| is_video(p) && !lumita_media::shell::is_cloud_only(p))
+            .and_then(|p| lumita_media::video::VideoFile::open(p).ok())
+            .map(|v| v.info().display_size());
         timing::mark("header");
 
         unsafe {
@@ -281,8 +290,8 @@ impl App {
             let _ = GetCursorPos(&mut pt);
             let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
             let disp = display_of(monitor);
-            let photo_dip = opened.as_ref().map_or((800.0, 600.0), |p| {
-                let (w, h) = p.display_size();
+            let size = opened.as_ref().map(Photo::display_size).or(video_size);
+            let photo_dip = size.map_or((800.0, 600.0), |(w, h)| {
                 let s = Sizing::new(w, h, disp, Rules::default());
                 let d = s.size_at(s.initial_zoom());
                 (d.w as f32, d.h as f32)
@@ -355,6 +364,7 @@ impl App {
                 strip_frames: Vec::new(),
                 scrub: None,
                 info_open: false,
+                shown_playing: false,
                 notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
@@ -1552,6 +1562,13 @@ impl App {
     }
 
     fn idle_tick(&mut self) -> Result<()> {
+        // A long video that reached its end stops: show Play again.
+        let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
+        if playing != self.shown_playing {
+            self.shown_playing = playing;
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
         if self
             .undo
             .as_ref()
