@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Required by branch protection. Until the first Rust code lands it only confirms the repository builds nothing.
+  check:
+    name: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Project state
+        id: state
+        shell: bash
+        run: |
+          if [ -f Cargo.toml ]; then echo "rust=true" >> "$GITHUB_OUTPUT"; else echo "rust=false" >> "$GITHUB_OUTPUT"; echo "No Rust code yet (design phase)."; fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.state.outputs.rust == 'true'
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: steps.state.outputs.rust == 'true'
+      - name: Format
+        if: steps.state.outputs.rust == 'true'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        if: steps.state.outputs.rust == 'true'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        if: steps.state.outputs.rust == 'true'
+        run: cargo test --workspace --locked

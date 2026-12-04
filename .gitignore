@@ -1,0 +1,23 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Windows packaging and signing (never commit keys)
+/dist
+*.pfx
+*.pem
+*.key
+*.cer
+
+# Local data and caches
+*.db
+*.db-journal
+/models
+.env
+
+# Editors and OS
+.vs/
+.idea/
+*.user
+.DS_Store
+Thumbs.db
