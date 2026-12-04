@@ -38,3 +38,6 @@ Decisions made while designing Lumita, newest last.
 | 27 | Index keyed by NTFS file ID | The unprivileged change journal has no file names |
 | 28 | Open items: frost that stays while unfocused; Default apps onboarding without a one-click button | Found in the spike |
 | 29 | Zoom out stops at the opening size or fit, whichever is smaller; the cap wins over the minimum display size | "The larger of fit and minimum" would make a photo smaller than the window unable to return to its opening size (#15) |
+| 30 | Video controls live in the filmstrip: the video's tile unfolds into a frame strip under a fixed center playhead; drag to scrub | Apple Photos' model; no separate progress bar; neighbours stay attached, so how many show depends on the video's length (§5.8) |
+| 31 | Strip length: one 54 DIP tile per 2 s, 4 to 40 tiles; play/pause, mute, loop clips ≤ 30 s; no volume or speed controls | Short clips keep context visible, long videos stay scrubbable; resolves the open question on video controls |
+| 32 | Trim in the same strip: keyframe-snapped stream copy by default (lossless), optional exact trim re-encoded with Windows' Media Foundation encoder | Lossless and fast; exact cuts without bundling a GPL encoder |
