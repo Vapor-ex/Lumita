@@ -359,6 +359,30 @@ impl Gfx {
         })
     }
 
+    /// Like [`Gfx::upload`], but copies into `reuse` when it has the same size (video frames:
+    /// no new GPU bitmap thirty times a second).
+    pub fn upload_reuse(
+        &self,
+        reuse: Option<&GpuPhoto>,
+        img: &Image,
+        orientation: Orientation,
+    ) -> Result<GpuPhoto> {
+        if let Some(r) = reuse {
+            let size = unsafe { r.bitmap.GetPixelSize() };
+            if (size.width, size.height) == (img.width, img.height) {
+                unsafe {
+                    r.bitmap
+                        .CopyFromMemory(None, img.pixels.as_ptr() as *const _, img.stride)?;
+                }
+                return Ok(GpuPhoto {
+                    bitmap: r.bitmap.clone(),
+                    orientation,
+                });
+            }
+        }
+        self.upload(img, orientation)
+    }
+
     fn brush(&self, c: Color) -> Result<ID2D1SolidColorBrush> {
         unsafe { self.dc.CreateSolidColorBrush(&c, None) }
     }
@@ -481,6 +505,34 @@ impl Gfx {
             ManuallyDrop::drop(&mut params.geometricMask);
         }
         Ok(())
+    }
+
+    /// Clip what is drawn next to a rounded rectangle, until [`Gfx::pop_clip`].
+    pub fn push_clip_round(&mut self, r: Rect, radius: f32) -> Result<()> {
+        unsafe {
+            let factory = self.dc.GetFactory()?;
+            let geo = factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect: r,
+                radiusX: radius,
+                radiusY: radius,
+            })?;
+            let mut params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect(-1e7, -1e7, 1e7, 1e7),
+                geometricMask: ManuallyDrop::new(Some(geo.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&params, None);
+            ManuallyDrop::drop(&mut params.geometricMask);
+        }
+        Ok(())
+    }
+
+    pub fn pop_clip(&mut self) {
+        unsafe { self.dc.PopLayer() };
     }
 
     /// A soft drop shadow for a photo at `dest` (cached while `dest` stays the same).

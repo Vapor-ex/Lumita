@@ -13,6 +13,7 @@ use lumita_render::filmstrip::{self, Budget};
 use lumita_render::gfx::{self, Gfx, GpuPhoto, Layer, Parts, color, rect};
 use lumita_render::sizing::{Display, Rules, Size, Sizing};
 use lumita_render::toolbar::{self, Action, Nav};
+use lumita_render::videostrip;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -32,6 +33,8 @@ const WM_APP_DECODED: u32 = WM_APP + 1;
 const CLEAR_TINT: f32 = 0.15;
 /// Posted when the folder has been sorted by date taken.
 const WM_APP_SORTED: u32 = WM_APP + 2;
+/// Posted by the video player when the next picture is due.
+const WM_APP_VIDEO: u32 = WM_APP + 3;
 /// Filmstrip thumbnails: size requested and memory kept.
 const THUMB_PX: u32 = 160;
 const THUMB_BUDGET: u64 = 64 * 1024 * 1024;
@@ -46,6 +49,18 @@ const TOAST_SECS: f32 = 15.0;
 const NOTICE_SECS: f32 = 6.0;
 /// Cross-fade from the embedded preview to the sharp photo (design §5.2).
 const CROSS_FADE: f64 = 0.15;
+
+/// Dragging the video's frame strip (design §5.8).
+struct Scrubbing {
+    /// Where the drag started (x, DIP) and the video position then.
+    start_x: f32,
+    start_pos: f64,
+    was_playing: bool,
+    /// The pointer moved far enough to be a drag rather than a click.
+    moved: bool,
+    /// The position shown now.
+    at: f64,
+}
 
 /// The photo on screen.
 struct Current {
@@ -191,6 +206,14 @@ pub struct App {
     notice: Option<(String, std::time::Instant)>,
     /// The filmstrip and position before the last delete, put back as they were by Undo.
     undo_strip: Option<(Vec<PathBuf>, usize)>,
+    /// Playback of the video on screen (design §5.8).
+    player: Option<lumita_media::player::Player>,
+    /// The next `open` comes from a double-click: a video starts playing.
+    autoplay: bool,
+    /// The video's frame strip: one picture per tile, as the worker delivers them (#71, #72).
+    strip_frames: Vec<Option<GpuPhoto>>,
+    /// Dragging the frame strip (scrubbing), if under way.
+    scrub: Option<Scrubbing>,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -323,6 +346,10 @@ impl App {
                 immersive: false,
                 undo: None,
                 undo_strip: None,
+                player: None,
+                autoplay: true,
+                strip_frames: Vec::new(),
+                scrub: None,
                 notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
@@ -452,6 +479,8 @@ impl App {
                     .unwrap_or_else(|_| vec![p.to_path_buf()]);
                 app.open(p)?;
             }
+            // From here on, moving to a video shows its first frame and waits (design §5.8).
+            app.autoplay = false;
             app.request_neighbours_and_thumbs();
             app.sort_by_date();
             SetTimer(Some(hwnd), TIMER_IDLE, 250, None);
@@ -642,17 +671,45 @@ impl App {
         };
         let toast = toast_text.is_some();
         let self_has_photo = self.current.is_some();
+        let video = self.showing_video();
+        let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
+        let muted = self.player.as_ref().is_some_and(|p| p.muted());
         let when = self.current.as_ref().and_then(|c| c.when.clone());
         let (ww0, wh0) = self
             .gfx
             .as_ref()
             .map(|g| g.size_dip())
             .unwrap_or((0.0, 0.0));
-        let strip: Vec<(usize, gfx::Rect, Option<GpuPhoto>)> =
-            filmstrip::layout(n, index as f32, ww0, wh0 - filmstrip::FROM_BOTTOM)
-                .into_iter()
-                .map(|(i, r)| (i, r, self.thumbs.get(&self.files[i]).cloned()))
+        let top = wh0 - filmstrip::FROM_BOTTOM;
+        // A video's filmstrip is its frame strip, with the neighbours attached (design §5.8).
+        let vstrip = self.strip_state().map(|(duration, position)| {
+            let l = videostrip::layout(n, index, duration, position, ww0, top);
+            let count = self.strip_frames.len().max(1);
+            let poster = self
+                .current
+                .as_ref()
+                .and_then(|c| self.thumbs.get(&c.path).cloned());
+            let frames: Vec<(gfx::Rect, Option<GpuPhoto>)> = l
+                .frames
+                .iter()
+                .map(|(t, r)| {
+                    let i = ((t / duration.max(1e-9)) * count as f64 - 0.5).round() as usize;
+                    let pic = self.strip_frames.get(i).cloned().flatten();
+                    (*r, pic.or_else(|| poster.clone()))
+                })
                 .collect();
+            let label = videostrip::time_label(position, duration);
+            (l.strip, frames, l.playhead, label)
+        });
+        let strip: Vec<(usize, gfx::Rect, Option<GpuPhoto>)> = match self.strip_state() {
+            Some((duration, position)) => {
+                videostrip::layout(n, index, duration, position, ww0, top).neighbours
+            }
+            None => filmstrip::layout(n, index as f32, ww0, top),
+        }
+        .into_iter()
+        .map(|(i, r)| (i, r, self.thumbs.get(&self.files[i]).cloned()))
+        .collect();
         let g = self.gfx()?;
         let (ww, _) = g.size_dip();
         let buttons = chrome::caption_buttons(ww);
@@ -692,8 +749,36 @@ impl App {
                 }
             }
         }
+        // A video's frame strip: frames edge to edge, a fixed playhead, the time above it.
+        if let Some((band, frames, playhead, label)) = &vstrip {
+            g.push_clip_round(*band, layout::RADIUS_SMALL)?;
+            for (r, pic) in frames {
+                match pic {
+                    Some(t) => g.draw_photo(
+                        t,
+                        *r,
+                        0.0,
+                        false,
+                        true,
+                        lumita_render::sizing::Filter::HighQuality,
+                    )?,
+                    None => g.fill_round(*r, 0.0, color(0x3a3a3a, 0.9))?,
+                }
+            }
+            g.pop_clip();
+            let (t, b) = (band.top - 4.0, band.bottom + 4.0);
+            g.fill_round(
+                gfx::rect(playhead - 1.5, t, playhead + 1.5, b),
+                1.5,
+                color(0xffffff, 0.95),
+            )?;
+            let tw = g.text_width(label, 12.0)? + 16.0;
+            let pill = gfx::rect(playhead - tw / 2.0, t - 18.0, playhead + tw / 2.0, t - 2.0);
+            g.fill_round(pill, 8.0, color(0x202020, 0.75))?;
+            g.text(label, pill, 12.0, color(0xffffff, 0.95))?;
+        }
         // Filmstrip (design §5.3): the current photo ringed; placeholders until thumbnails land.
-        if n > 1 {
+        if n > 1 || vstrip.is_some() {
             for (i, r, thumb) in &strip {
                 if *i == index {
                     let ring = gfx::rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0);
@@ -717,8 +802,12 @@ impl App {
         if self_has_photo {
             g.fill_round(toolbar::bar(ww, wh), toolbar::BUTTON / 2.0, patch)?;
             let fg = color(0xffffff, 0.9);
-            for (a, r) in toolbar::buttons(ww, wh) {
-                let (glyph, mirror) = toolbar::glyph(a);
+            for (a, r) in toolbar::buttons(ww, wh, video) {
+                let (glyph, mirror) = match a {
+                    Action::PlayPause if playing => (toolbar::GLYPH_PAUSE, false),
+                    Action::Mute if muted => (toolbar::GLYPH_MUTED, false),
+                    _ => toolbar::glyph(a),
+                };
                 g.icon(glyph, r, 16.0, fg, mirror)?;
             }
             // Previous and next at the sides (none at the ends of the folder).
@@ -816,6 +905,11 @@ impl App {
     /// Show another photo in the same window, which keeps its size (design §3). A prefetched
     /// photo appears at once; otherwise its thumbnail stands in until the worker delivers.
     fn open(&mut self, path: &Path) -> Result<()> {
+        // Leaving a video stops it.
+        self.player = None;
+        self.strip_frames.clear();
+        self.scrub = None;
+        let autoplay = std::mem::take(&mut self.autoplay);
         let key = path.to_path_buf();
         let cached = self.sharp_cache.get(&key).cloned();
         let preview = self.thumbs.get(&key).cloned();
@@ -853,7 +947,14 @@ impl App {
             let generation = w.next_generation();
             if !instant {
                 let (bw, bh) = self.screen_box();
-                for kind in [Kind::Preview, Kind::Screen(bw, bh)] {
+                // A local video's pictures come from its player; the preview is the poster.
+                let local_video = is_video(path) && !lumita_media::shell::is_cloud_only(path);
+                let kinds: &[Kind] = if local_video {
+                    &[Kind::Preview]
+                } else {
+                    &[Kind::Preview, Kind::Screen(bw, bh)]
+                };
+                for kind in kinds.iter().cloned() {
                     w.request(Request {
                         generation,
                         path: key.clone(),
@@ -862,9 +963,125 @@ impl App {
                 }
             }
         }
+        if is_video(path) && !lumita_media::shell::is_cloud_only(path) {
+            self.start_player(autoplay)?;
+        }
         self.render_all()?;
         self.request_neighbours_and_thumbs();
         Ok(())
+    }
+
+    /// Start playback of the video on screen (paused unless `play`).
+    fn start_player(&mut self, play: bool) -> Result<()> {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        let (bw, bh) = self.screen_box();
+        let target = self.hwnd.0 as isize;
+        let wake = move || unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_APP_VIDEO,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        };
+        match lumita_media::player::Player::open(&path, bw, bh, wake) {
+            Ok(p) => {
+                if let Some(c) = &mut self.current {
+                    c.size = p.info().display_size();
+                    c.size_known = true;
+                }
+                timing::log(&format!(
+                    "video {}: {:?}, {}",
+                    path.display(),
+                    p.info(),
+                    if p.has_sound() { "sound" } else { "no sound" }
+                ));
+                if play {
+                    p.play();
+                }
+                // The frame strip's pictures (keyframes, so they come quickly).
+                let tiles = videostrip::tiles(p.info().duration);
+                self.strip_frames = vec![None; tiles];
+                if let Some(w) = &self.worker {
+                    w.request(Request {
+                        generation: w.generation(),
+                        path: path.clone(),
+                        kind: Kind::Strip {
+                            tiles,
+                            px: THUMB_PX,
+                        },
+                    });
+                }
+                self.player = Some(p);
+                self.render_overlay()?;
+            }
+            Err(e) => {
+                timing::log(&format!("video {}: {e}", path.display()));
+                self.notice = Some((
+                    "Lumita can't play this video".to_string(),
+                    std::time::Instant::now(),
+                ));
+                self.render_overlay()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The player says a picture is due: show it.
+    fn on_video_frame(&mut self) -> Result<()> {
+        let Some(p) = &self.player else { return Ok(()) };
+        let Some(frame) = p.take_frame() else {
+            return Ok(());
+        };
+        let orientation = p.orientation();
+        let reuse = self.current.as_ref().and_then(|c| c.sharp.clone());
+        let gpu = self
+            .gfx()?
+            .upload_reuse(reuse.as_ref(), &frame.image, orientation)?;
+        let first = self.current.as_ref().is_some_and(|c| !c.settled);
+        if let Some(c) = &mut self.current {
+            c.sharp = Some(gpu);
+            c.settled = true;
+        }
+        if first {
+            self.gfx()?.set_opacity(Layer::Sharp, 1.0)?;
+        }
+        self.render_photo()?;
+        // The frame strip slides under the playhead (only while the controls show).
+        if self.controls_shown {
+            self.render_overlay()?;
+        }
+        self.gfx()?.commit()
+    }
+
+    /// Play or pause the video on screen.
+    fn toggle_play(&mut self) -> Result<()> {
+        if let Some(p) = &self.player {
+            if p.is_playing() {
+                p.pause();
+            } else {
+                p.play();
+            }
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
+        Ok(())
+    }
+
+    fn toggle_mute(&mut self) -> Result<()> {
+        if let Some(p) = &self.player {
+            p.set_muted(!p.muted());
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the item on screen is a video (its toolbar has playback buttons).
+    fn showing_video(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| is_video(&c.path))
     }
 
     /// Decode the next and previous two photos ahead, and the visible filmstrip thumbnails.
@@ -908,6 +1125,7 @@ impl App {
     /// Results from the decode worker.
     fn on_decoded(&mut self) -> Result<()> {
         let (mut photo_changed, mut strip_changed, mut fade_in) = (false, false, false);
+        let mut start_player = false;
         while let Some(outcome) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
             let d = match outcome {
                 Ok(d) => d,
@@ -933,6 +1151,10 @@ impl App {
                     None => c.size = guess_size(&gpu),
                 }
                 photo_changed = true;
+                // A cloud video is on this PC now: play it from here.
+                if is_video(&c.path) && self.player.is_none() && c.size_known {
+                    start_player = true;
+                }
                 // A cloud photo is on this PC now: open it for its date and later zooming.
                 if c.photo.is_none() && !is_video(&c.path) && c.size_known {
                     c.photo = self.codec.open(&c.path).ok();
@@ -972,8 +1194,14 @@ impl App {
                         photo_changed = true;
                     }
                 }
-                // Drawn by the video frame strip (#71), with playback.
-                Kind::Strip { .. } | Kind::StripFrame { .. } => {}
+                // One picture of the video's frame strip.
+                Kind::StripFrame { i, of, .. } => {
+                    if is_current && self.strip_frames.len() == of && i < of {
+                        self.strip_frames[i] = Some(gpu);
+                        strip_changed = true;
+                    }
+                }
+                Kind::Strip { .. } => {}
                 Kind::Screen(..) => {
                     let keep: Vec<PathBuf> =
                         filmstrip::prefetch_order(self.index, self.files.len())
@@ -1013,6 +1241,9 @@ impl App {
         if photo_changed || strip_changed {
             self.gfx()?.commit()?;
         }
+        if start_player {
+            self.start_player(false)?;
+        }
         Ok(())
     }
 
@@ -1047,6 +1278,8 @@ impl App {
                 self.files = files;
                 self.index = i;
             }
+            // A double-click: a video starts playing.
+            self.autoplay = true;
             self.open(&p)?;
             self.sort_by_date();
         }
@@ -1070,6 +1303,8 @@ impl App {
                 self.immersive = !self.immersive;
                 self.update_controls()
             }
+            Action::PlayPause => self.toggle_play(),
+            Action::Mute => self.toggle_mute(),
         }
     }
 
@@ -1424,10 +1659,125 @@ impl App {
         Ok(())
     }
 
+    /// The video's duration and the position its frame strip shows, while a video is current.
+    fn strip_state(&self) -> Option<(f64, f64)> {
+        let p = self.player.as_ref()?;
+        let duration = p.info().duration;
+        let position = match &self.scrub {
+            Some(s) if s.moved => s.at,
+            _ => p.position(),
+        };
+        (duration > 0.0).then_some((duration, position.clamp(0.0, duration)))
+    }
+
+    /// Whether `(x, y)` is on the filmstrip while a video's frame strip shows.
+    fn on_video_strip(&self, y: f32) -> bool {
+        self.strip_state().is_some()
+            && self
+                .gfx
+                .as_ref()
+                .map(|g| g.size_dip().1 - filmstrip::FROM_BOTTOM)
+                .is_some_and(|top| y >= top - 6.0 && y < top + filmstrip::THUMB + 6.0)
+    }
+
+    fn scrub_start(&mut self, x: f32) {
+        let Some(p) = &self.player else { return };
+        let pos = p.position();
+        self.scrub = Some(Scrubbing {
+            start_x: x,
+            start_pos: pos,
+            was_playing: p.is_playing(),
+            moved: false,
+            at: pos,
+        });
+    }
+
+    /// Dragging the strip: the video follows (nearest keyframe while moving).
+    fn scrub_move(&mut self, x: f32) -> Result<()> {
+        let (Some(s), Some(p)) = (&mut self.scrub, &self.player) else {
+            return Ok(());
+        };
+        let dx = x - s.start_x;
+        if !s.moved && dx.abs() < 4.0 {
+            return Ok(());
+        }
+        if !s.moved {
+            s.moved = true;
+            p.pause();
+        }
+        match videostrip::scrub(s.start_pos, dx, p.info().duration) {
+            videostrip::Scrub::Seek(t) => {
+                if (t - s.at).abs() > 0.02 {
+                    s.at = t;
+                    p.seek(t, false);
+                }
+                self.render_overlay()?;
+                self.gfx()?.commit()
+            }
+            to @ (videostrip::Scrub::Previous | videostrip::Scrub::Next) => {
+                self.scrub = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.step(if to == videostrip::Scrub::Next { 1 } else { -1 })
+            }
+        }
+    }
+
+    /// The drag ends: the exact frame, and playback resumes if it was playing. A click without a
+    /// drag goes to the frame or the neighbour under the pointer.
+    fn scrub_end(&mut self, x: f32, y: f32) -> Result<()> {
+        let Some(s) = self.scrub.take() else {
+            return Ok(());
+        };
+        let Some(p) = &self.player else { return Ok(()) };
+        if s.moved {
+            p.seek(s.at, true);
+            if s.was_playing {
+                p.play();
+            }
+            self.render_overlay()?;
+            return self.gfx()?.commit();
+        }
+        let (ww, wh) = self
+            .gfx
+            .as_ref()
+            .map(|g| g.size_dip())
+            .unwrap_or((0.0, 0.0));
+        let Some((duration, position)) = self.strip_state() else {
+            return Ok(());
+        };
+        let l = videostrip::layout(
+            self.files.len(),
+            self.index,
+            duration,
+            position,
+            ww,
+            wh - filmstrip::FROM_BOTTOM,
+        );
+        let inside = |r: &gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        if let Some((i, _)) = l.neighbours.iter().find(|(_, r)| inside(r)) {
+            self.index = *i;
+            let path = self.files[*i].clone();
+            return self.open(&path);
+        }
+        if inside(&l.strip) {
+            let t = position
+                + f64::from(x - l.playhead) * duration / f64::from(l.strip.right - l.strip.left);
+            if let Some(p) = &self.player {
+                p.seek(t.clamp(0.0, duration), true);
+            }
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
+        Ok(())
+    }
+
     fn filmstrip_band(&self) -> Option<gfx::Rect> {
         let (ww, wh) = self.gfx.as_ref()?.size_dip();
         let top = wh - filmstrip::FROM_BOTTOM;
-        (self.files.len() > 1).then(|| gfx::rect(0.0, top, ww, top + filmstrip::THUMB))
+        (self.files.len() > 1 || self.player.is_some())
+            .then(|| gfx::rect(0.0, top, ww, top + filmstrip::THUMB))
     }
 
     fn interactive_areas(&self) -> Vec<gfx::Rect> {
@@ -1442,7 +1792,10 @@ impl App {
                 out.push(toast_rect(ww));
             }
         }
-        if let (Some(_), Some(r)) = (self.zoom, self.photo_rect()) {
+        // A zoomed photo is dragged to pan; a video is clicked to play or pause.
+        if (self.zoom.is_some() || self.player.is_some())
+            && let Some(r) = self.photo_rect()
+        {
             out.push(r);
         }
         out
@@ -1454,7 +1807,7 @@ impl App {
             return false;
         };
         let inside = |r: gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        toolbar::hit(ww, wh, x, y).is_some()
+        toolbar::hit(ww, wh, self.showing_video(), x, y).is_some()
             || toolbar::nav_hit(ww, wh, x, y).is_some()
             || self.filmstrip_band().is_some_and(inside)
             || (self.undo.is_some() && inside(toast_rect(ww)))
@@ -1466,7 +1819,7 @@ impl App {
             .as_ref()
             .map(|g| g.size_dip())
             .unwrap_or((0.0, 0.0));
-        if let Some(a) = toolbar::hit(ww, wh, x, y) {
+        if let Some(a) = toolbar::hit(ww, wh, self.showing_video(), x, y) {
             return self.act(a);
         }
         if let Some(nav) = toolbar::nav_hit(ww, wh, x, y) {
@@ -1477,12 +1830,24 @@ impl App {
             return self.undo_delete();
         }
         let top = wh - filmstrip::FROM_BOTTOM;
-        if let Some(i) = filmstrip::hit(self.files.len(), self.index as f32, ww, top, x, y)
+        if self.strip_state().is_none()
+            && let Some(i) = filmstrip::hit(self.files.len(), self.index as f32, ww, top, x, y)
             && i != self.index
         {
             self.index = i;
             let p = self.files[i].clone();
             self.open(&p)?;
+            return Ok(());
+        }
+        // A click on a video plays or pauses it.
+        if self.player.is_some()
+            && let Some(r) = self.photo_rect()
+            && x >= r.left
+            && x < r.right
+            && y >= r.top
+            && y < r.bottom
+        {
+            return self.toggle_play();
         }
         Ok(())
     }
@@ -1625,6 +1990,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
                 app.gfx()?.resize(w, h, dpi)?;
                 app.render_all()?;
+                let (bw, bh) = app.screen_box();
+                if let Some(p) = &app.player {
+                    p.set_size(bw, bh);
+                }
             }
             done
         }
@@ -1663,18 +2032,31 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 app.render_photo()?;
                 app.gfx()?.commit()?;
             }
+            if app.scrub.is_some() {
+                let (x, _) = dip_from_lparam(hwnd, lp, false);
+                app.scrub_move(x)?;
+            }
             done
         }
         WM_LBUTTONDOWN => {
             let (x, y) = dip_from_lparam(hwnd, lp, false);
-            if app.zoom.is_some() && !app.over_control(x, y) {
+            if app.on_video_strip(y) {
+                app.scrub_start(x);
+                unsafe { SetCapture(hwnd) };
+            } else if app.zoom.is_some() && !app.over_control(x, y) {
                 app.drag = Some((dip_from_lparam(hwnd, lp, false), app.pan));
                 unsafe { SetCapture(hwnd) };
             }
             done
         }
         WM_LBUTTONUP => {
-            if app.drag.take().is_some() {
+            if app.scrub.is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                let (x, y) = dip_from_lparam(hwnd, lp, false);
+                app.scrub_end(x, y)?;
+            } else if app.drag.take().is_some() {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -1682,6 +2064,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 let (x, y) = dip_from_lparam(hwnd, lp, false);
                 app.click(x, y)?;
             }
+            done
+        }
+        WM_APP_VIDEO => {
+            app.on_video_frame()?;
             done
         }
         WM_APP_SORTED => {
@@ -1698,7 +2084,17 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             let ctrl = wp.0 & 0x8 != 0; // MK_CONTROL
             // Touchpads scroll in small steps; mouse wheels in whole notches (120).
             let smooth = delta % 120 != 0;
-            if !ctrl && smooth && app.zoom.is_some() {
+            let (_, py) = dip_from_lparam(hwnd, lp, true);
+            if !ctrl
+                && app.on_video_strip(py)
+                && let (Some(p), Some((duration, position))) = (&app.player, app.strip_state())
+            {
+                // One notch: one tile of the strip.
+                let per_tile = duration / videostrip::tiles(duration) as f64;
+                p.seek(position - f64::from(delta) / 120.0 * per_tile, true);
+                app.render_overlay()?;
+                app.gfx()?.commit()?;
+            } else if !ctrl && smooth && app.zoom.is_some() {
                 app.pan_by(0.0, f32::from(delta) / 2.0)?;
             } else {
                 let at = dip_from_lparam(hwnd, lp, true);
@@ -1732,6 +2128,8 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 }
                 VK_DELETE => app.act(Action::Delete)?,
                 VK_I => app.act(Action::Immersive)?,
+                VK_SPACE => app.toggle_play()?,
+                VK_M => app.toggle_mute()?,
                 VK_Z if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => app.undo_delete()?,
                 _ => {}
             }

@@ -1,5 +1,6 @@
 //! Decoding, color, thumbnails and metadata. No UI (docs/plan.md).
 
+pub mod audio;
 pub mod color;
 pub mod decode;
 pub mod ffmpeg;
@@ -7,6 +8,7 @@ pub mod heif;
 mod heif_rotate;
 pub mod metadata;
 pub mod orientation;
+pub mod player;
 pub mod raw;
 pub mod rotate;
 pub mod shell;
