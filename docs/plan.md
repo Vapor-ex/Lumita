@@ -58,9 +58,29 @@ Rules that keep the layout honest:
 |---|---|---|
 | Rust (stable, MSVC) | 1.100+ | Pinned by `rust-toolchain.toml` |
 | Visual Studio Build Tools | 2019 or 2022 | C++ build tools for the MSVC linker |
-| Windows SDK | 10.0.19041+ | `signtool` for signing |
+| Windows SDK | 10.0.22621+ for native builds | `signtool` for signing; FFmpeg 9 needs the C11 headers (`stdalign.h`, `stdbit.h`) of newer SDKs. Not needed if you use CI's prebuilt libraries |
 | Windows App SDK runtime | 2.7 | `winget install Microsoft.WindowsAppRuntime.2` (needed for the WinUI panels) |
 | cargo-deny | 0.22+ | `cargo install --locked cargo-deny` |
-| vcpkg + CMake | latest | From 0.1, for the native libraries |
+| vcpkg | at the `builtin-baseline` in `vcpkg.json` | For the native libraries; brings its own CMake and Ninja |
 
 WinUI is used from Rust through [winui3-rs](https://github.com/Alovchin91/winui3-rs) (MIT, community-maintained), **without** its `MsixDynamicDependency` feature; the [spike report](spike-report.md) confirmed it.
+
+## Native libraries
+
+libheif (with libde265 for decoding and Kvazaar for encoding), dav1d, LibRaw and FFmpeg are built from source with vcpkg in manifest mode ([`vcpkg.json`](../vcpkg.json)), as DLLs (`x64-windows` triplet). The `builtin-baseline` pins every version; bumping it is a reviewed change.
+
+```
+git clone https://github.com/microsoft/vcpkg E:\dev-cachecpkg
+E:\dev-cachecpkgootstrap-vcpkg.bat -disableMetrics
+set VCPKG_DEFAULT_BINARY_CACHE=E:\dev-cachecpkg-archives
+E:\dev-cachecpkgcpkg.exe install --triplet x64-windows      (in the repository root)
+python scripts\check_native_licenses.py
+```
+
+The result lands in `vcpkg_installed/` (not committed). **Without a local build:** download the `native-x64-windows` artifact of the latest [Native libraries](https://github.com/Vapor-ex/Lumita/actions/workflows/native.yml) run on `main` (`gh run download -n native-x64-windows -D vcpkg_installed/x64-windows`). The first build takes a while (FFmpeg dominates); later builds reuse the binary cache. CI ([native.yml](../.github/workflows/native.yml)) builds the same set with a cached binary archive whenever `vcpkg.json` changes.
+
+**License guard rails** ([`check_native_licenses.py`](../scripts/check_native_licenses.py), run in CI):
+
+- libheif's default features are off, because its `hevc` feature pulls in the GPL x265 encoder.
+- FFmpeg is built without the `gpl`, `version3` and `nonfree` features; the check reads avutil's license string and configuration to prove it. Hardware decoding (D3D11VA, DXVA2) is enabled by the port on Windows.
+- No x264/x265 binaries may appear, and every library must ship a license file. `--collect DIR` gathers them for the installer (#27).

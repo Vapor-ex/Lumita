@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "lumita",
+  "description": "Native libraries for Lumita, linked dynamically (docs/design.md §9, docs/plan.md license policy).",
+  "builtin-baseline": "ce8bee37fe721f950c78224cda5983aef6626ad5",
+  "dependencies": [
+    {
+      "$comment": "HEIC/HEIF. Default features are off because 'hevc' pulls in the GPL x265 encoder; Kvazaar (BSD) encodes instead.",
+      "name": "libheif",
+      "default-features": false,
+      "features": ["libde265", "kvazaar", "dav1d"]
+    },
+    {
+      "$comment": "RAW: embedded previews in 0.1, full decode later. Used under LGPL-2.1.",
+      "name": "libraw"
+    },
+    {
+      "$comment": "Video with D3D11VA hardware decoding (enabled by the port on Windows). LGPL only: never add the 'gpl', 'version3' or 'nonfree' features.",
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": ["avcodec", "avformat", "swresample", "swscale"]
+    }
+  ]
+}
