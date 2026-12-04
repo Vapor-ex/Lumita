@@ -56,7 +56,7 @@ No account, no cloud, no telemetry. Your photos stay where they are: Lumita keep
 
 ## What's next
 
-Lumita 0.2 is everything you need to view and browse. Next: Years and Months views, albums, search ("dog", "beach"), places and trips, and later, on-device People. Follow the [roadmap](https://github.com/users/Vapor-ex/projects/1), and [open an issue](https://github.com/Vapor-ex/Lumita/issues) with what you miss from the old Windows Photos app.
+Lumita 0.2 is everything you need to view and browse. Next, in 0.3: simple edits (crop, straighten, mirror, filters and adjustments), copy and share, Years and Months, and albums. Then search ("dog", "beach"), places and trips, and on-device People. Follow the [roadmap](https://github.com/users/Vapor-ex/projects/1), and [open an issue](https://github.com/Vapor-ex/Lumita/issues) with what you miss from the old Windows Photos app.
 
 ## Build from source
 
