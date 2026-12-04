@@ -396,7 +396,7 @@ impl App {
                 library: None,
                 library_mode: false,
                 lib: crate::library_view::LibraryView::new(lumita_core::library::Collection::All),
-                grid_thumbs: crate::library_view::Thumbs::new(128 * 1024 * 1024),
+                grid_thumbs: crate::library_view::Thumbs::new(320 * 1024 * 1024),
                 grid_requested: HashMap::new(),
                 lib_refreshed: std::time::Instant::now(),
                 from_tile: None,

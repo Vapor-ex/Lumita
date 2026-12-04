@@ -17,12 +17,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// Thumbnail size (longer side, pixels).
-pub const THUMB: u32 = 256;
+/// Thumbnail size: the shorter side, in pixels, so a thumbnail cropped to a square tile stays
+/// sharp up to tiles this big.
+pub const THUMB: u32 = 384;
 /// Index format: raise to re-index everything (new metadata, new thumbnail size).
-const INDEX_VERSION: i64 = 1;
+// 2: thumbnails 384 px on the shorter side (were 256 px on the longer side).
+const INDEX_VERSION: i64 = 2;
 /// Removed files stay in the index this long (design §6.5).
 const KEEP_REMOVED: i64 = 30 * 24 * 3600;
+/// Pack numbers of this index version start here (older versions' packs are deleted once
+/// everything has been redone).
+const PACK_BASE: u32 = INDEX_VERSION as u32 * 1000;
 /// A pack file is closed and a new one started at this size.
 const PACK_LIMIT: u64 = 256 * 1024 * 1024;
 
@@ -831,6 +836,7 @@ impl Indexer {
             })
             .unwrap_or_default();
         if todo.is_empty() {
+            self.drop_old_packs();
             self.update_progress(false);
             (self.wake)();
             return false;
@@ -913,7 +919,8 @@ impl Indexer {
             let n = self
                 .pack
                 .as_ref()
-                .map_or_else(|| self.last_pack(), |p| p.n + 1);
+                .map_or_else(|| self.last_pack(), |p| p.n + 1)
+                .max(PACK_BASE);
             let path = self.dir.join("thumbs").join(format!("pack-{n}.bin"));
             let file = std::fs::OpenOptions::new()
                 .create(true)
@@ -930,15 +937,35 @@ impl Indexer {
         Some((p.n, at, jpeg.len() as u32))
     }
 
-    /// The pack to continue: the newest one.
+    /// The pack to continue: the newest one of this index version.
     fn last_pack(&self) -> u32 {
         self.db
-            .query_row("SELECT MAX(thumb_pack) FROM assets", [], |r| {
-                r.get::<_, Option<i64>>(0)
-            })
+            .query_row(
+                "SELECT MAX(thumb_pack) FROM assets WHERE thumb_pack >= ?1",
+                params![PACK_BASE],
+                |r| r.get::<_, Option<i64>>(0),
+            )
             .ok()
             .flatten()
-            .unwrap_or(0) as u32
+            .unwrap_or(i64::from(PACK_BASE)) as u32
+    }
+
+    /// Once everything is indexed in this version, delete pack files of older versions (their
+    /// thumbnails are no longer referenced).
+    fn drop_old_packs(&self) {
+        let Ok(rd) = std::fs::read_dir(self.dir.join("thumbs")) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let n = name
+                .strip_prefix("pack-")
+                .and_then(|r| r.strip_suffix(".bin"))
+                .and_then(|n| n.parse::<u32>().ok());
+            if n.is_some_and(|n| n < PACK_BASE) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 }
 
@@ -950,7 +977,7 @@ fn index_file(
     cloud: bool,
 ) -> Option<Indexed> {
     if cloud {
-        let thumb = lumita_media::shell::thumbnail(path, THUMB).ok()?;
+        let thumb = lumita_media::shell::thumbnail(path, THUMB * 3 / 2).ok()?;
         return Some(Indexed {
             taken: None,
             size: (thumb.width, thumb.height),
@@ -963,7 +990,12 @@ fn index_file(
         let mut v = lumita_media::video::VideoFile::open(path).ok()?;
         let info = v.info().clone();
         let thumb = v
-            .frame_at(0.0, false, THUMB, THUMB)
+            .frame_at(
+                0.0,
+                false,
+                cover(info.width, info.height).0,
+                cover(info.width, info.height).1,
+            )
             .ok()
             .and_then(|(img, _)| codec.upright(&img, info.orientation).ok());
         return Some(Indexed {
@@ -978,9 +1010,17 @@ fn index_file(
     // The embedded preview when it is big enough, else a scaled decode.
     let img = codec
         .embedded_preview(&photo)
-        .filter(|p| p.width.min(p.height) >= 120)
+        .filter(|p| p.width.min(p.height) >= THUMB)
         .map(Ok)
-        .unwrap_or_else(|| codec.decode_scaled(&photo, THUMB, THUMB))
+        .unwrap_or_else(|| {
+            let (w, h) = cover(photo.width, photo.height);
+            let (w, h) = if photo.orientation.swaps_axes() {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            codec.decode_scaled(&photo, w, h)
+        })
         .ok()
         .and_then(|img| codec.upright(&img, photo.orientation).ok());
     Some(Indexed {
@@ -989,6 +1029,19 @@ fn index_file(
         duration: None,
         thumb: img,
     })
+}
+
+/// The box that scales a `w × h` picture so its shorter side is [`THUMB`] (never enlarged).
+fn cover(w: u32, h: u32) -> (u32, u32) {
+    let short = w.min(h).max(1);
+    if short <= THUMB {
+        return (w.max(1), h.max(1));
+    }
+    let k = f64::from(THUMB) / f64::from(short);
+    (
+        ((f64::from(w) * k).round() as u32).max(1),
+        ((f64::from(h) * k).round() as u32).max(1),
+    )
 }
 
 /// Average color of an image (0xRRGGBB).

@@ -519,6 +519,16 @@ impl Codec {
             let mut props: Option<IPropertyBag2> = None;
             enc.CreateNewFrame(&mut frame, &mut props)?;
             let frame = frame.ok_or(windows::Win32::Foundation::E_FAIL)?;
+            if let Some(bag) = &props {
+                // Thumbnails: 0.85 keeps them crisp at about a third less space than 0.9.
+                let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+                let opt = windows::Win32::System::Com::StructuredStorage::PROPBAG2 {
+                    pstrName: windows::core::PWSTR(name.as_mut_ptr()),
+                    ..Default::default()
+                };
+                let value = windows::Win32::System::Variant::VARIANT::from(0.85f32);
+                let _ = bag.Write(1, &opt, &value);
+            }
             frame.Initialize(props.as_ref())?;
             frame.SetSize(img.width, img.height)?;
             let src = self.f.CreateBitmapFromMemory(
