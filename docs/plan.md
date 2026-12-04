@@ -70,10 +70,10 @@ WinUI is used from Rust through [winui3-rs](https://github.com/Alovchin91/winui3
 libheif (with libde265 for decoding and Kvazaar for encoding), dav1d, LibRaw and FFmpeg are built from source with vcpkg in manifest mode ([`vcpkg.json`](../vcpkg.json)), as DLLs (`x64-windows` triplet). The `builtin-baseline` pins every version; bumping it is a reviewed change.
 
 ```
-git clone https://github.com/microsoft/vcpkg E:\dev-cachecpkg
-E:\dev-cachecpkgootstrap-vcpkg.bat -disableMetrics
-set VCPKG_DEFAULT_BINARY_CACHE=E:\dev-cachecpkg-archives
-E:\dev-cachecpkgcpkg.exe install --triplet x64-windows      (in the repository root)
+git clone https://github.com/microsoft/vcpkg E:\dev-cache\vcpkg
+E:\dev-cache\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+set VCPKG_DEFAULT_BINARY_CACHE=E:\dev-cache\vcpkg-archives
+E:\dev-cache\vcpkg\vcpkg.exe install --triplet x64-windows      (in the repository root)
 python scripts\check_native_licenses.py
 ```
 
@@ -85,4 +85,4 @@ The result lands in `vcpkg_installed/` (not committed). **Without a local build:
 - FFmpeg is built without the `gpl`, `version3` and `nonfree` features; the check reads avutil's license string and configuration to prove it. Hardware decoding (D3D11VA, DXVA2) is enabled by the port on Windows.
 - No x264/x265 binaries may appear, and every library must ship a license file. `--collect DIR` gathers them for the installer (#27).
 
-**Rust side.** The native libraries are **loaded at run time**, when the first HEIC or video is opened (`LoadLibraryExW` + `GetProcAddress`), never linked: photo cold starts don't pay for them, Lumita still runs if they are missing, and the CI `check` job needs no native build. They are looked for next to `Lumita.exe`, then in `LUMITA_NATIVE_BIN`, then (debug builds) in `vcpkg_installedd-windowsin`; their tests skip with a message when the DLLs aren't found. FFmpeg's struct layouts come from [`crates/lumita-media/src/ffmpeg/sys.rs`](../crates/lumita-media/src/ffmpeg/sys.rs), generated for the pinned version by [`tools/gen-ffmpeg-bindings.sh`](../tools/gen-ffmpeg-bindings.sh) (bindgen-cli + libclang); rerun it when FFmpeg is bumped, and Lumita refuses FFmpeg DLLs of another major version.
+**Rust side.** The native libraries are **loaded at run time**, when the first HEIC or video is opened (`LoadLibraryExW` + `GetProcAddress`), never linked: photo cold starts don't pay for them, Lumita still runs if they are missing, and the CI `check` job needs no native build. They are looked for next to `Lumita.exe`, then in `LUMITA_NATIVE_BIN`, then (debug builds) in `vcpkg_installed\x64-windows\bin`; their tests skip with a message when the DLLs aren't found. FFmpeg's struct layouts come from [`crates/lumita-media/src/ffmpeg/sys.rs`](../crates/lumita-media/src/ffmpeg/sys.rs), generated for the pinned version by [`tools/gen-ffmpeg-bindings.sh`](../tools/gen-ffmpeg-bindings.sh) (bindgen-cli + libclang); rerun it when FFmpeg is bumped, and Lumita refuses FFmpeg DLLs of another major version.
