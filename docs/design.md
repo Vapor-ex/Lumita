@@ -147,7 +147,7 @@ Each step cross-fades into the next (150 ms), so there is never a visible jump. 
 
 ### 5.5 Info panel
 
-A frosted pop-up inside the window (WinUI, loaded on first use): date and time, camera and lens, exposure, dimensions and file size, location with a place name (offline, [§10.3](#103-places-and-travel)), file path with "Show in folder", and the albums the photo belongs to.
+A frosted panel on the right of the window, drawn with the rest of the viewer (Direct2D, so it opens instantly and needs no WinUI runtime; decision 33): date and time, camera and lens, exposure, dimensions and file size, location with a place name (offline, [§10.3](#103-places-and-travel)), file path with "Show in folder", and the albums the photo belongs to. Opened with the toolbar's ⓘ button or Alt+Enter (Properties, as in Explorer); Esc closes it; it stays open from photo to photo. In 0.1 the location shows as coordinates; place names arrive with the library (0.3).
 
 ### 5.6 Edits
 
