@@ -1,11 +1,13 @@
-//! The decode worker (design §11): decoding never runs on the UI thread. Requests carry a
-//! generation; when the user moves on, the UI bumps the generation and stale requests are skipped
-//! instead of decoded. Results go back over a channel, and the UI is woken with a window message.
+//! The decode workers (design §11): decoding never runs on the UI thread. A few threads share
+//! one queue, served by priority (the photo on screen first, filmstrip thumbnails last) and in
+//! request order within a priority. Requests carry a generation; when the user moves on, the UI
+//! bumps the generation and stale requests are skipped instead of decoded (the UI asks again for
+//! what is still wanted). Results go back over a channel, and the UI is woken with a message.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 
 use lumita_media::{Codec, Image, Orientation};
 
@@ -53,15 +55,136 @@ pub struct Decoded {
     pub orientation: Orientation,
 }
 
-enum Message {
-    Decode(Request),
-    DisplayProfile(Option<PathBuf>),
+impl Kind {
+    /// Lower is sooner: previews (instant feedback), then sharp photos, then full resolution and
+    /// video strips (asked for on demand), then thumbnails.
+    fn priority(&self) -> u8 {
+        match self {
+            Kind::Preview => 0,
+            Kind::Screen(..) => 1,
+            Kind::Full | Kind::Strip { .. } | Kind::StripFrame { .. } => 2,
+            Kind::Thumb(_) => 3,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    /// (priority, sequence, request); the smallest (priority, sequence) goes first.
+    items: Vec<(u8, u64, Request)>,
+    next_seq: u64,
+    /// The display profile and how many times it changed (each thread follows the latest).
+    profile: (u64, Option<PathBuf>),
+    closed: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
 }
 
 pub struct Worker {
-    tx: Sender<Message>,
+    shared: Arc<Shared>,
     pub results: Receiver<Decoded>,
     generation: Arc<AtomicU64>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.shared.queue.lock() {
+            q.closed = true;
+        }
+        self.shared.ready.notify_all();
+    }
+}
+
+/// Decode threads: half the cores, two to four (each decode is itself single-threaded).
+fn thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get() / 2)
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+/// Decode one photo request.
+fn decode_photo(codec: &Codec, req: &Request) -> Option<Decoded> {
+    let photo = codec.open(&req.path).ok()?;
+    let image = match req.kind {
+        Kind::Preview => codec
+            .embedded_preview(&photo)
+            .map(Ok)
+            .unwrap_or_else(|| codec.decode_scaled(&photo, 320, 320)),
+        Kind::Screen(w, h) => codec.decode_screen(&photo, w, h),
+        Kind::Full => codec.decode_scaled(&photo, FULL_MAX, FULL_MAX),
+        Kind::Thumb(n) => codec
+            .embedded_preview(&photo)
+            .map(Ok)
+            .unwrap_or_else(|| codec.decode_scaled(&photo, n, n)),
+        Kind::Strip { .. } | Kind::StripFrame { .. } => return None,
+    }
+    .ok()?;
+    Some(Decoded {
+        path: req.path.clone(),
+        kind: req.kind.clone(),
+        image,
+        orientation: photo.orientation,
+    })
+}
+
+fn run(
+    shared: Arc<Shared>,
+    current: Arc<AtomicU64>,
+    out: Sender<Decoded>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let Ok(mut codec) = Codec::new() else { return };
+    let mut profile_seen = 0;
+    loop {
+        let (req, profile) = {
+            let Ok(mut q) = shared.queue.lock() else {
+                return;
+            };
+            loop {
+                if q.closed {
+                    return;
+                }
+                if let Some(best) = q
+                    .items
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (p, seq, _))| (*p, *seq))
+                    .map(|(i, _)| i)
+                {
+                    let (_, _, req) = q.items.swap_remove(best);
+                    let profile = (q.profile.0 != profile_seen).then(|| q.profile.clone());
+                    break (req, profile);
+                }
+                let Ok(next) = shared.ready.wait(q) else {
+                    return;
+                };
+                q = next;
+            }
+        };
+        if let Some((version, icc)) = profile {
+            let _ = codec.set_display_profile(icc.as_deref());
+            profile_seen = version;
+        }
+        // Skip work the UI no longer wants: the user moved on.
+        if req.generation < current.load(Ordering::Acquire) {
+            continue;
+        }
+        let done = if is_video(&req.path) {
+            decode_video(&req)
+        } else {
+            decode_photo(&codec, &req).into_iter().collect()
+        };
+        for d in done {
+            if out.send(d).is_err() {
+                return;
+            }
+            wake();
+        }
+    }
 }
 
 /// Video requests: the poster frame for previews and thumbnails, a screen-size first frame, or
@@ -112,78 +235,35 @@ fn decode_video(req: &Request) -> Vec<Decoded> {
 }
 
 impl Worker {
-    /// Start the worker. `wake` is called after each result (posts a message to the window).
-    pub fn start(wake: impl Fn() + Send + 'static) -> Self {
-        let (tx, rx) = channel::<Message>();
+    /// Start the workers. `wake` is called after each result (posts a message to the window).
+    pub fn start(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue::default()),
+            ready: Condvar::new(),
+        });
         let (out, results) = channel();
         let generation = Arc::new(AtomicU64::new(0));
-        let current = generation.clone();
-        std::thread::Builder::new()
-            .name("lumita-decode".into())
-            .spawn(move || {
-                let Ok(mut codec) = Codec::new() else { return };
-                while let Ok(msg) = rx.recv() {
-                    let req = match msg {
-                        Message::DisplayProfile(p) => {
-                            let _ = codec.set_display_profile(p.as_deref());
-                            continue;
-                        }
-                        Message::Decode(r) => r,
-                    };
-                    // Skip work the UI no longer wants (the thumbnails of a whole folder are
-                    // cheap to re-request; photos the user scrolled past are not decoded).
-                    if req.generation < current.load(Ordering::Acquire)
-                        && !matches!(req.kind, Kind::Thumb(_))
-                    {
-                        continue;
-                    }
-                    if is_video(&req.path) {
-                        for d in decode_video(&req) {
-                            if out.send(d).is_err() {
-                                return;
-                            }
-                            wake();
-                        }
-                        continue;
-                    }
-                    let Ok(photo) = codec.open(&req.path) else {
-                        continue;
-                    };
-                    let image = match req.kind {
-                        Kind::Preview => codec
-                            .embedded_preview(&photo)
-                            .map(Ok)
-                            .unwrap_or_else(|| codec.decode_scaled(&photo, 320, 320)),
-                        Kind::Screen(w, h) => codec.decode_screen(&photo, w, h),
-                        Kind::Full => codec.decode_scaled(&photo, FULL_MAX, FULL_MAX),
-                        Kind::Thumb(n) => codec
-                            .embedded_preview(&photo)
-                            .map(Ok)
-                            .unwrap_or_else(|| codec.decode_scaled(&photo, n, n)),
-                        Kind::Strip { .. } | Kind::StripFrame { .. } => continue,
-                    };
-                    let Ok(image) = image else { continue };
-                    let done = Decoded {
-                        path: req.path,
-                        kind: req.kind,
-                        image,
-                        orientation: photo.orientation,
-                    };
-                    if out.send(done).is_err() {
-                        break;
-                    }
-                    wake();
-                }
-            })
-            .expect("start decode thread");
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        for i in 0..thread_count() {
+            let (shared, current, out, wake) = (
+                shared.clone(),
+                generation.clone(),
+                out.clone(),
+                wake.clone(),
+            );
+            std::thread::Builder::new()
+                .name(format!("lumita-decode-{i}"))
+                .spawn(move || run(shared, current, out, wake))
+                .expect("start decode thread");
+        }
         Self {
-            tx,
+            shared,
             results,
             generation,
         }
     }
 
-    /// Start a new generation (the user moved to another photo): older photo requests are dropped.
+    /// Start a new generation (the user moved to another photo): older requests are dropped.
     pub fn next_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -193,11 +273,22 @@ impl Worker {
     }
 
     pub fn request(&self, r: Request) {
-        let _ = self.tx.send(Message::Decode(r));
+        if let Ok(mut q) = self.shared.queue.lock() {
+            // Requests from older generations will be skipped anyway: drop them now, so the
+            // queue stays short while the user scrolls fast.
+            let g = self.generation();
+            q.items.retain(|(_, _, old)| old.generation >= g);
+            let seq = q.next_seq;
+            q.next_seq += 1;
+            q.items.push((r.kind.priority(), seq, r));
+        }
+        self.shared.ready.notify_one();
     }
 
     pub fn set_display_profile(&self, icc: Option<PathBuf>) {
-        let _ = self.tx.send(Message::DisplayProfile(icc));
+        if let Ok(mut q) = self.shared.queue.lock() {
+            q.profile = (q.profile.0 + 1, icc);
+        }
     }
 }
 
@@ -245,22 +336,28 @@ mod tests {
         );
         assert_eq!((r.image.width, r.image.height), (64, 48)); // at least the target size
 
-        // A request from an old generation is skipped; thumbnails are always served.
+        // Requests from an old generation are skipped, thumbnails too (the UI asks again for
+        // the ones still visible); the current generation is served.
         let old = g;
-        w.next_generation();
+        let now = w.next_generation();
+        for kind in [Kind::Screen(32, 32), Kind::Thumb(16)] {
+            w.request(Request {
+                generation: old,
+                path: b.clone(),
+                kind,
+            });
+        }
         w.request(Request {
-            generation: old,
-            path: b.clone(),
-            kind: Kind::Screen(32, 32),
-        });
-        w.request(Request {
-            generation: old,
+            generation: now,
             path: b.clone(),
             kind: Kind::Thumb(16),
         });
         let r = w.results.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(r.kind, Kind::Thumb(16));
-        assert!(w.results.recv_timeout(Duration::from_millis(200)).is_err());
+        assert_eq!(
+            (r.path.clone(), r.kind.clone()),
+            (b.clone(), Kind::Thumb(16))
+        );
+        assert!(w.results.recv_timeout(Duration::from_millis(300)).is_err());
         assert_eq!(woken.load(Ordering::Relaxed), 2);
 
         // Unreadable files are skipped, not fatal.
@@ -277,6 +374,14 @@ mod tests {
         let r = w.results.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(r.kind, Kind::Preview);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn priorities() {
+        assert!(Kind::Preview.priority() < Kind::Screen(1, 1).priority());
+        assert!(Kind::Screen(1, 1).priority() < Kind::Full.priority());
+        assert!(Kind::Full.priority() < Kind::Thumb(1).priority());
+        assert!((2..=4).contains(&thread_count()));
     }
 
     #[test]

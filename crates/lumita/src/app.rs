@@ -142,6 +142,8 @@ pub struct App {
     zoom: Option<f64>,
     pan: (f32, f32),
     drag: Option<((f32, f32), (f32, f32))>,
+    /// Horizontal two-finger scrolling at rest, summed until it counts as a swipe (#22).
+    swipe: (f32, std::time::Instant),
     hover: Option<Hit>,
     pressed: Option<Hit>,
     worker: Option<Worker>,
@@ -149,7 +151,9 @@ pub struct App {
     sharp_cache: Budget<PathBuf, GpuPhoto>,
     thumbs: Budget<PathBuf, GpuPhoto>,
     /// Thumbnails already requested, so scrolling doesn't ask twice.
-    thumbs_requested: HashMap<PathBuf, ()>,
+    /// Thumbnails asked for, with the generation that asked (stale requests are dropped by the
+    /// worker, so a thumbnail still visible is asked for again in the new generation).
+    thumbs_requested: HashMap<PathBuf, u64>,
     /// The filmstrip in date-taken order, delivered by a background pass (design §5.3).
     sorted: std::sync::Arc<std::sync::Mutex<Option<Vec<PathBuf>>>>,
     last_move: std::time::Instant,
@@ -278,6 +282,7 @@ impl App {
                 zoom: None,
                 pan: (0.0, 0.0),
                 drag: None,
+                swipe: (0.0, std::time::Instant::now()),
                 hover: None,
                 pressed: None,
                 worker: None,
@@ -817,8 +822,9 @@ impl App {
         let top = wh - filmstrip::FROM_BOTTOM;
         for (i, _) in filmstrip::layout(self.files.len(), self.index as f32, ww, top) {
             let path = self.files[i].clone();
-            if !self.thumbs.contains(&path) && !self.thumbs_requested.contains_key(&path) {
-                self.thumbs_requested.insert(path.clone(), ());
+            if !self.thumbs.contains(&path) && self.thumbs_requested.get(&path) != Some(&generation)
+            {
+                self.thumbs_requested.insert(path.clone(), generation);
                 w.request(Request {
                     generation,
                     path,
@@ -1256,6 +1262,36 @@ impl App {
         }
     }
 
+    /// Move a zoomed photo by `(dx, dy)` DIP (two-finger scrolling).
+    fn pan_by(&mut self, dx: f32, dy: f32) -> Result<()> {
+        self.pan.0 += dx;
+        self.pan.1 += dy;
+        self.render_photo()?;
+        self.gfx()?.commit()
+    }
+
+    /// Horizontal two-finger scrolling at rest: a swipe to the next or previous photo, one photo
+    /// per swipe (the touchpad keeps sending deltas as the swipe coasts out).
+    fn swipe(&mut self, delta: f32) -> Result<()> {
+        const THRESHOLD: f32 = 180.0;
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(450);
+        let (sum, last) = self.swipe;
+        let now = std::time::Instant::now();
+        let gap = now.duration_since(last);
+        if sum.abs() >= THRESHOLD && gap < PAUSE {
+            // Already stepped for this swipe: wait until it coasts out.
+            self.swipe = (sum, now);
+            return Ok(());
+        }
+        let sum = if gap >= PAUSE { delta } else { sum + delta };
+        self.swipe = (sum, now);
+        if sum.abs() >= THRESHOLD {
+            // Fingers moving left scroll right (positive): the next photo.
+            self.step(if sum > 0.0 { 1 } else { -1 })?;
+        }
+        Ok(())
+    }
+
     fn filmstrip_band(&self) -> Option<gfx::Rect> {
         let (ww, wh) = self.gfx.as_ref()?.size_dip();
         let top = wh - filmstrip::FROM_BOTTOM;
@@ -1516,6 +1552,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             }
             done
         }
+        // Keep the frost while another window is active (#52): DWM shows the backdrop as long as
+        // the window's frame is drawn active, and Lumita has no frame that would show the
+        // difference. Focus and keyboard input are not affected.
+        WM_NCACTIVATE => Ok(Some(unsafe { DefWindowProcW(hwnd, msg, WPARAM(1), lp) })),
         WM_APP_SORTED => {
             app.on_sorted()?;
             done
@@ -1525,9 +1565,26 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             done
         }
         WM_MOUSEWHEEL => {
-            let notches = f64::from(((wp.0 >> 16) & 0xffff) as i16) / 120.0;
-            let at = dip_from_lparam(hwnd, lp, true);
-            app.zoom_at(1.15f64.powf(notches), at)?;
+            let delta = ((wp.0 >> 16) & 0xffff) as i16;
+            // A touchpad pinch arrives as Ctrl + wheel; Ctrl + wheel on a mouse zooms too.
+            let ctrl = wp.0 & 0x8 != 0; // MK_CONTROL
+            // Touchpads scroll in small steps; mouse wheels in whole notches (120).
+            let smooth = delta % 120 != 0;
+            if !ctrl && smooth && app.zoom.is_some() {
+                app.pan_by(0.0, f32::from(delta) / 2.0)?;
+            } else {
+                let at = dip_from_lparam(hwnd, lp, true);
+                app.zoom_at(1.15f64.powf(f64::from(delta) / 120.0), at)?;
+            }
+            done
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = f32::from(((wp.0 >> 16) & 0xffff) as i16);
+            if app.zoom.is_some() {
+                app.pan_by(-delta / 2.0, 0.0)?;
+            } else {
+                app.swipe(delta)?;
+            }
             done
         }
         WM_KEYDOWN => {
