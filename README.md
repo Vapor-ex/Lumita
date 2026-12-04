@@ -15,7 +15,7 @@
 
 ## Install
 
-Download **`Lumita-0.1.0-setup-x64.exe`** from the [latest release](https://github.com/Vapor-ex/Lumita/releases/latest) and run it. It installs for your account only (no administrator rights) and never starts with Windows; at the end it opens Settings so you can choose Lumita for photos and videos. Or take the portable zip and run `Lumita.exe` from anywhere.
+Download **`Lumita-0.1.0-setup-x64.exe`** from [Releases](https://github.com/Vapor-ex/Lumita/releases) and run it. It installs for your account only (no administrator rights) and never starts with Windows; at the end it opens Settings so you can choose Lumita for photos and videos. Or take the portable zip and run `Lumita.exe` from anywhere.
 
 Windows 11 (64-bit) is required. The installer is not code-signed yet, so SmartScreen may warn: choose **More info → Run anyway**, or check the download first with `gh attestation verify` (see the release notes).
 
