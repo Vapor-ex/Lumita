@@ -2,12 +2,14 @@
 //! preview first and cross-fades to the sharp screen-size decode; later double-clicks arrive by
 //! `WM_COPYDATA` and replace the photo without resizing the window.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use lumita_core::settings::{Backdrop, Settings};
 use lumita_media::{Codec, Photo};
 use lumita_render::chrome::{self, Hit, layout};
 use lumita_render::display;
+use lumita_render::filmstrip::{self, Budget};
 use lumita_render::gfx::{self, Gfx, GpuPhoto, Layer, Parts, color, rect};
 use lumita_render::sizing::{Display, Rules, Size, Sizing};
 use windows::Win32::Foundation::*;
@@ -20,7 +22,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result};
 
+use crate::worker::{Kind, Request, Worker};
 use crate::{instance, timing};
+
+/// Posted by the decode worker when results are waiting.
+const WM_APP_DECODED: u32 = WM_APP + 1;
+/// Filmstrip thumbnails: size requested and memory kept.
+const THUMB_PX: u32 = 160;
+const THUMB_BUDGET: u64 = 64 * 1024 * 1024;
 
 const TIMER_SETTLE: usize = 1;
 /// Cross-fade from the embedded preview to the sharp photo (design §5.2).
@@ -53,6 +62,12 @@ pub struct App {
     drag: Option<((f32, f32), (f32, f32))>,
     hover: Option<Hit>,
     pressed: Option<Hit>,
+    worker: Option<Worker>,
+    /// Sharp screen-size photos on the GPU (design §5.3: 512 MB, least recently viewed out).
+    sharp_cache: Budget<PathBuf, GpuPhoto>,
+    thumbs: Budget<PathBuf, GpuPhoto>,
+    /// Thumbnails already requested, so scrolling doesn't ask twice.
+    thumbs_requested: HashMap<PathBuf, ()>,
 }
 
 /// The display the window is on, for sizing.
@@ -156,6 +171,10 @@ impl App {
                 drag: None,
                 hover: None,
                 pressed: None,
+                worker: None,
+                sharp_cache: Budget::new(filmstrip::BUDGET_BYTES),
+                thumbs: Budget::new(THUMB_BUDGET),
+                thumbs_requested: HashMap::new(),
             });
             let title = HSTRING::from("Lumita");
             let hwnd = CreateWindowExW(
@@ -246,6 +265,21 @@ impl App {
 
             app.load_sharp()?;
             timing::mark("sharp_pixels");
+
+            // From here on, decoding runs on the worker: neighbours and thumbnails.
+            let target = hwnd.0 as isize;
+            app.worker = Some(Worker::start(move || {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_DECODED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }));
+            if let Some(w) = &app.worker {
+                w.set_display_profile(display::color_profile(monitor));
+            }
+            app.request_neighbours_and_thumbs();
             Ok(app)
         }
     }
@@ -384,6 +418,18 @@ impl App {
     fn render_overlay(&mut self) -> Result<()> {
         let frost = self.settings.backdrop == Backdrop::Frost;
         let hover = self.hover;
+        let n = self.files.len();
+        let index = self.index;
+        let (ww0, wh0) = self
+            .gfx
+            .as_ref()
+            .map(|g| g.size_dip())
+            .unwrap_or((0.0, 0.0));
+        let strip: Vec<(usize, gfx::Rect, Option<GpuPhoto>)> =
+            filmstrip::layout(n, index as f32, ww0, wh0 - filmstrip::FROM_BOTTOM)
+                .into_iter()
+                .map(|(i, r)| (i, r, self.thumbs.get(&self.files[i]).cloned()))
+                .collect();
         let g = self.gfx()?;
         let (ww, _) = g.size_dip();
         let buttons = chrome::caption_buttons(ww);
@@ -423,6 +469,26 @@ impl App {
                 }
             }
         }
+        // Filmstrip (design §5.3): the current photo ringed; placeholders until thumbnails land.
+        if n > 1 {
+            for (i, r, thumb) in &strip {
+                if *i == index {
+                    let ring = gfx::rect(r.left - 3.0, r.top - 3.0, r.right + 3.0, r.bottom + 3.0);
+                    g.fill_round(ring, 6.0, color(0xffffff, 0.9))?;
+                }
+                match thumb {
+                    Some(t) => g.draw_photo(
+                        t,
+                        *r,
+                        layout::RADIUS_SMALL,
+                        false,
+                        true,
+                        lumita_render::sizing::Filter::HighQuality,
+                    )?,
+                    None => g.fill_round(*r, layout::RADIUS_SMALL, color(0x3a3a3a, 0.9))?,
+                }
+            }
+        }
         g.end(Layer::Overlay)
     }
 
@@ -443,6 +509,9 @@ impl App {
         let orientation = c.photo.orientation;
         let sharp = self.gfx()?.upload(&img, orientation)?;
         if let Some(c) = &mut self.current {
+            let bytes = u64::from(img.width) * u64::from(img.height) * 4;
+            self.sharp_cache
+                .insert(c.path.clone(), sharp.clone(), bytes, &[]);
             c.sharp = Some(sharp);
         }
         self.render_photo()?;
@@ -460,30 +529,160 @@ impl App {
         Ok(())
     }
 
-    /// Show another photo in the same window, which keeps its size (design §3).
+    /// The decode box for screen-size photos (physical pixels): the photo area.
+    fn screen_box(&self) -> (u32, u32) {
+        match (self.viewport(), self.gfx.as_ref()) {
+            (Some((_, v)), Some(g)) => {
+                let s = f64::from(g.scale());
+                ((v.w * s) as u32, (v.h * s) as u32)
+            }
+            _ => (1920, 1080),
+        }
+    }
+
+    /// Show another photo in the same window, which keeps its size (design §3). A prefetched
+    /// photo appears at once; otherwise its thumbnail stands in until the worker delivers.
     fn open(&mut self, path: &Path) -> Result<()> {
         let photo = self.codec.open(path)?;
-        let orientation = photo.orientation;
-        let preview = match self
-            .codec
-            .embedded_preview(&photo)
-            .or_else(|| self.codec.decode_scaled(&photo, 320, 320).ok())
-        {
-            Some(img) => Some(self.gfx()?.upload(&img, orientation)?),
-            None => None,
-        };
+        let key = path.to_path_buf();
+        let cached = self.sharp_cache.get(&key).cloned();
+        let preview = self.thumbs.get(&key).cloned();
+        let instant = cached.is_some();
         self.current = Some(Current {
-            path: path.to_path_buf(),
+            path: key.clone(),
             photo,
             preview,
-            sharp: None,
-            settled: false,
+            sharp: cached,
+            settled: instant,
         });
         self.zoom = None;
         self.pan = (0.0, 0.0);
-        self.gfx()?.set_opacity(Layer::Sharp, 0.0)?;
+        self.gfx()?
+            .set_opacity(Layer::Sharp, if instant { 1.0 } else { 0.0 })?;
+        if let Some(w) = &self.worker {
+            let generation = w.next_generation();
+            if !instant {
+                let (bw, bh) = self.screen_box();
+                for kind in [Kind::Preview, Kind::Screen(bw, bh)] {
+                    w.request(Request {
+                        generation,
+                        path: key.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
         self.render_all()?;
-        self.load_sharp()
+        self.request_neighbours_and_thumbs();
+        Ok(())
+    }
+
+    /// Decode the next and previous two photos ahead, and the visible filmstrip thumbnails.
+    fn request_neighbours_and_thumbs(&mut self) {
+        let Some(w) = &self.worker else { return };
+        let generation = w.generation();
+        let (bw, bh) = self.screen_box();
+        for i in filmstrip::prefetch_order(self.index, self.files.len())
+            .into_iter()
+            .skip(1)
+        {
+            let path = self.files[i].clone();
+            if !self.sharp_cache.contains(&path) {
+                w.request(Request {
+                    generation,
+                    path,
+                    kind: Kind::Screen(bw, bh),
+                });
+            }
+        }
+        let (ww, wh) = self
+            .gfx
+            .as_ref()
+            .map(|g| g.size_dip())
+            .unwrap_or((0.0, 0.0));
+        let top = wh - filmstrip::FROM_BOTTOM;
+        for (i, _) in filmstrip::layout(self.files.len(), self.index as f32, ww, top) {
+            let path = self.files[i].clone();
+            if !self.thumbs.contains(&path) && !self.thumbs_requested.contains_key(&path) {
+                self.thumbs_requested.insert(path.clone(), ());
+                w.request(Request {
+                    generation,
+                    path,
+                    kind: Kind::Thumb(THUMB_PX),
+                });
+            }
+        }
+    }
+
+    /// Results from the decode worker.
+    fn on_decoded(&mut self) -> Result<()> {
+        let (mut photo_changed, mut strip_changed, mut fade_in) = (false, false, false);
+        while let Some(d) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
+            let gpu = self.gfx()?.upload(&d.image, d.orientation)?;
+            let bytes = u64::from(d.image.width) * u64::from(d.image.height) * 4;
+            let is_current = self.current.as_ref().is_some_and(|c| c.path == d.path);
+            match d.kind {
+                Kind::Thumb(_) => {
+                    self.thumbs.insert(d.path.clone(), gpu.clone(), bytes, &[]);
+                    strip_changed = true;
+                    if is_current
+                        && let Some(c) = &mut self.current
+                        && c.preview.is_none()
+                        && c.sharp.is_none()
+                    {
+                        c.preview = Some(gpu);
+                        photo_changed = true;
+                    }
+                }
+                Kind::Preview => {
+                    if is_current
+                        && let Some(c) = &mut self.current
+                        && c.sharp.is_none()
+                    {
+                        c.preview = Some(gpu);
+                        photo_changed = true;
+                    }
+                }
+                Kind::Screen(..) => {
+                    let keep: Vec<PathBuf> =
+                        filmstrip::prefetch_order(self.index, self.files.len())
+                            .into_iter()
+                            .map(|i| self.files[i].clone())
+                            .collect();
+                    self.sharp_cache
+                        .insert(d.path.clone(), gpu.clone(), bytes, &keep);
+                    if is_current
+                        && let Some(c) = &mut self.current
+                        && c.sharp.is_none()
+                    {
+                        c.sharp = Some(gpu);
+                        photo_changed = true;
+                        fade_in = true;
+                    }
+                }
+            }
+        }
+        if photo_changed {
+            self.render_photo()?;
+        }
+        if strip_changed {
+            self.render_overlay()?;
+        }
+        if fade_in {
+            self.gfx()?.fade(Layer::Sharp, 0.0, 1.0, CROSS_FADE)?;
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    TIMER_SETTLE,
+                    (CROSS_FADE * 1000.0) as u32 + 50,
+                    None,
+                );
+            }
+        }
+        if photo_changed || strip_changed {
+            self.gfx()?.commit()?;
+        }
+        Ok(())
     }
 
     /// A photo handed over by a later double-click (single instance, #13).
@@ -525,8 +724,15 @@ impl App {
             return Ok(());
         }
         self.monitor = m;
-        self.codec
-            .set_display_profile(display::color_profile(m).as_deref())?;
+        let profile = display::color_profile(m);
+        self.codec.set_display_profile(profile.as_deref())?;
+        if let Some(w) = &self.worker {
+            w.set_display_profile(profile);
+        }
+        // Decoded pixels were converted for the old display.
+        self.sharp_cache = Budget::new(filmstrip::BUDGET_BYTES);
+        self.thumbs = Budget::new(THUMB_BUDGET);
+        self.thumbs_requested.clear();
         if let Some(p) = self.current.as_ref().map(|c| c.path.clone()) {
             self.open(&p)?;
         }
@@ -562,12 +768,37 @@ impl App {
         self.gfx()?.commit()
     }
 
+    fn filmstrip_band(&self) -> Option<gfx::Rect> {
+        let (ww, wh) = self.gfx.as_ref()?.size_dip();
+        let top = wh - filmstrip::FROM_BOTTOM;
+        (self.files.len() > 1).then(|| gfx::rect(0.0, top, ww, top + filmstrip::THUMB))
+    }
+
     fn interactive_areas(&self) -> Vec<gfx::Rect> {
-        // A zoomed photo is dragged to pan; at rest, the photo drags the window like the backdrop.
-        match (self.zoom, self.photo_rect()) {
-            (Some(_), Some(r)) => vec![r],
-            _ => Vec::new(),
+        // The filmstrip takes clicks. A zoomed photo is dragged to pan; at rest, the photo drags
+        // the window like the backdrop.
+        let mut out: Vec<gfx::Rect> = self.filmstrip_band().into_iter().collect();
+        if let (Some(_), Some(r)) = (self.zoom, self.photo_rect()) {
+            out.push(r);
         }
+        out
+    }
+
+    fn click(&mut self, x: f32, y: f32) -> Result<()> {
+        let (ww, wh) = self
+            .gfx
+            .as_ref()
+            .map(|g| g.size_dip())
+            .unwrap_or((0.0, 0.0));
+        let top = wh - filmstrip::FROM_BOTTOM;
+        if let Some(i) = filmstrip::hit(self.files.len(), self.index as f32, ww, top, x, y)
+            && i != self.index
+        {
+            self.index = i;
+            let p = self.files[i].clone();
+            self.open(&p)?;
+        }
+        Ok(())
     }
 
     fn hit(&self, x: f32, y: f32) -> Hit {
@@ -758,7 +989,14 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+            } else {
+                let (x, y) = dip_from_lparam(hwnd, lp, false);
+                app.click(x, y)?;
             }
+            done
+        }
+        WM_APP_DECODED => {
+            app.on_decoded()?;
             done
         }
         WM_MOUSEWHEEL => {

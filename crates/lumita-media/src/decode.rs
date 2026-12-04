@@ -288,6 +288,38 @@ impl Codec {
         }
     }
 
+    /// Write pixels to a PNG file (lossless; for exports and tests).
+    pub fn save_png(&self, img: &Image, path: &Path) -> Result<()> {
+        unsafe {
+            let stream = self.f.CreateStream()?;
+            stream.InitializeFromFilename(
+                &HSTRING::from(path.as_os_str()),
+                windows::Win32::Foundation::GENERIC_WRITE.0,
+            )?;
+            let enc = self
+                .f
+                .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
+            let mut frame = None;
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+            let frame = frame.ok_or(windows::Win32::Foundation::E_FAIL)?;
+            frame.Initialize(None)?;
+            frame.SetSize(img.width, img.height)?;
+            let src = self.f.CreateBitmapFromMemory(
+                img.width,
+                img.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                img.stride,
+                &img.pixels,
+            )?;
+            let mut pf = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut pf)?;
+            frame.WriteSource(&src, std::ptr::null())?;
+            frame.Commit()?;
+            enc.Commit()
+        }
+    }
+
     /// Turn stored pixels upright (for thumbnails and exports; the viewer rotates on the GPU).
     pub fn upright(&self, img: &Image, o: Orientation) -> Result<Image> {
         if o == Orientation::Normal {
