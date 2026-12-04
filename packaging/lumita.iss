@@ -37,6 +37,8 @@ LicenseFile=..\LICENSE
 
 [Files]
 Source: "{#SourceDir}\Lumita.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Native libraries (HEIC: libheif, libde265, Kvazaar, dav1d), loaded only when needed.
+Source: "{#SourceDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 Source: "..\README.md"; DestDir: "{app}"
 ; Third-party licenses of the bundled native libraries (from the Native libraries workflow).

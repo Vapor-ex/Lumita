@@ -11,6 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read         # download the native libraries from the Native libraries workflow
   contents: write       # create the release
   id-token: write       # sign the build provenance (Sigstore)
   attestations: write   # publish the attestation
@@ -30,6 +31,19 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
       - name: Build
         run: cargo build --release -p lumita --locked
+      - name: Native libraries (from the latest Native libraries run on main)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = gh run list -R $env:GITHUB_REPOSITORY -w native.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId'
+          if (-not $run) { throw 'No successful Native libraries run on main' }
+          gh run download $run -R $env:GITHUB_REPOSITORY -n native-x64-windows -D native
+          gh run download $run -R $env:GITHUB_REPOSITORY -n native-licenses -D target/release/licenses
+          # HEIC: libheif with libde265 (decode), Kvazaar (encode), dav1d (AVIF). Loaded on demand.
+          foreach ($dll in 'heif', 'libde265', 'kvazaar', 'dav1d') {
+            Copy-Item "native/bin/$dll.dll" target/release/
+          }
       - name: Inno Setup
         shell: pwsh
         run: |
@@ -47,7 +61,8 @@ jobs:
           $v = '${{ steps.v.outputs.version }}'
           $out = "Lumita-$v-portable-x64"
           New-Item -ItemType Directory $out | Out-Null
-          Copy-Item target/release/Lumita.exe, README.md, LICENSE $out
+          Copy-Item target/release/Lumita.exe, target/release/*.dll, README.md, LICENSE $out
+          Copy-Item -Recurse target/release/licenses "$out/licenses"
           Compress-Archive -Path "$out/*" -DestinationPath "$out.zip"
           Get-FileHash "Lumita-$v-setup-x64.exe", "$out.zip" -Algorithm SHA256 |
             ForEach-Object { "{0}  {1}" -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
