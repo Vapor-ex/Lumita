@@ -359,6 +359,30 @@ impl Gfx {
         })
     }
 
+    /// Like [`Gfx::upload`], but copies into `reuse` when it has the same size (video frames:
+    /// no new GPU bitmap thirty times a second).
+    pub fn upload_reuse(
+        &self,
+        reuse: Option<&GpuPhoto>,
+        img: &Image,
+        orientation: Orientation,
+    ) -> Result<GpuPhoto> {
+        if let Some(r) = reuse {
+            let size = unsafe { r.bitmap.GetPixelSize() };
+            if (size.width, size.height) == (img.width, img.height) {
+                unsafe {
+                    r.bitmap
+                        .CopyFromMemory(None, img.pixels.as_ptr() as *const _, img.stride)?;
+                }
+                return Ok(GpuPhoto {
+                    bitmap: r.bitmap.clone(),
+                    orientation,
+                });
+            }
+        }
+        self.upload(img, orientation)
+    }
+
     fn brush(&self, c: Color) -> Result<ID2D1SolidColorBrush> {
         unsafe { self.dc.CreateSolidColorBrush(&c, None) }
     }

@@ -9,6 +9,9 @@ pub enum Action {
     Delete,
     Info,
     Immersive,
+    /// Videos: play or pause, and sound on or off (in place of the rotate buttons).
+    PlayPause,
+    Mute,
 }
 
 pub const ACTIONS: [Action; 5] = [
@@ -18,6 +21,22 @@ pub const ACTIONS: [Action; 5] = [
     Action::Info,
     Action::Immersive,
 ];
+
+/// The toolbar's buttons: for a video, play/pause and mute replace rotate (design §5.8).
+pub fn actions(video: bool) -> [Action; 5] {
+    let mut a = ACTIONS;
+    if video {
+        a[0] = Action::PlayPause;
+        a[1] = Action::Mute;
+    }
+    a
+}
+
+/// Playback icons: play or pause, sound or muted.
+pub const GLYPH_PLAY: char = '\u{E768}';
+pub const GLYPH_PAUSE: char = '\u{E769}';
+pub const GLYPH_SOUND: char = '\u{E767}';
+pub const GLYPH_MUTED: char = '\u{E74F}';
 
 /// Button size and the toolbar's distance from the window bottom (DIP).
 pub const BUTTON: f32 = 40.0;
@@ -34,6 +53,8 @@ pub fn glyph(a: Action) -> (char, bool) {
         Action::Delete => ('\u{E74D}', false),
         Action::Info => ('\u{E946}', false),
         Action::Immersive => ('\u{E740}', false),
+        Action::PlayPause => (GLYPH_PLAY, false),
+        Action::Mute => (GLYPH_SOUND, false),
     }
 }
 
@@ -83,17 +104,18 @@ pub fn bar(width: f32, height: f32) -> Rect {
 }
 
 /// Each button's rectangle (DIP).
-pub fn buttons(width: f32, height: f32) -> [(Action, Rect); 5] {
+pub fn buttons(width: f32, height: f32, video: bool) -> [(Action, Rect); 5] {
     let b = bar(width, height);
+    let actions = actions(video);
     std::array::from_fn(|k| {
         let x = b.left + 10.0 + k as f32 * BUTTON;
-        (ACTIONS[k], rect(x, b.top, x + BUTTON, b.bottom))
+        (actions[k], rect(x, b.top, x + BUTTON, b.bottom))
     })
 }
 
 /// The button under `(x, y)`.
-pub fn hit(width: f32, height: f32, x: f32, y: f32) -> Option<Action> {
-    buttons(width, height)
+pub fn hit(width: f32, height: f32, video: bool, x: f32, y: f32) -> Option<Action> {
+    buttons(width, height, video)
         .into_iter()
         .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
         .map(|(a, _)| a)
@@ -118,11 +140,11 @@ mod tests {
 
     #[test]
     fn hit_each_button() {
-        for (a, r) in buttons(1000.0, 800.0) {
+        for (a, r) in buttons(1000.0, 800.0, false) {
             let (x, y) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-            assert_eq!(hit(1000.0, 800.0, x, y), Some(a));
+            assert_eq!(hit(1000.0, 800.0, false, x, y), Some(a));
         }
-        assert_eq!(hit(1000.0, 800.0, 10.0, 10.0), None);
+        assert_eq!(hit(1000.0, 800.0, false, 10.0, 10.0), None);
     }
 
     #[test]

@@ -32,6 +32,8 @@ const WM_APP_DECODED: u32 = WM_APP + 1;
 const CLEAR_TINT: f32 = 0.15;
 /// Posted when the folder has been sorted by date taken.
 const WM_APP_SORTED: u32 = WM_APP + 2;
+/// Posted by the video player when the next picture is due.
+const WM_APP_VIDEO: u32 = WM_APP + 3;
 /// Filmstrip thumbnails: size requested and memory kept.
 const THUMB_PX: u32 = 160;
 const THUMB_BUDGET: u64 = 64 * 1024 * 1024;
@@ -191,6 +193,10 @@ pub struct App {
     notice: Option<(String, std::time::Instant)>,
     /// The filmstrip and position before the last delete, put back as they were by Undo.
     undo_strip: Option<(Vec<PathBuf>, usize)>,
+    /// Playback of the video on screen (design §5.8).
+    player: Option<lumita_media::player::Player>,
+    /// The next `open` comes from a double-click: a video starts playing.
+    autoplay: bool,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -323,6 +329,8 @@ impl App {
                 immersive: false,
                 undo: None,
                 undo_strip: None,
+                player: None,
+                autoplay: true,
                 notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
@@ -452,6 +460,8 @@ impl App {
                     .unwrap_or_else(|_| vec![p.to_path_buf()]);
                 app.open(p)?;
             }
+            // From here on, moving to a video shows its first frame and waits (design §5.8).
+            app.autoplay = false;
             app.request_neighbours_and_thumbs();
             app.sort_by_date();
             SetTimer(Some(hwnd), TIMER_IDLE, 250, None);
@@ -642,6 +652,9 @@ impl App {
         };
         let toast = toast_text.is_some();
         let self_has_photo = self.current.is_some();
+        let video = self.showing_video();
+        let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
+        let muted = self.player.as_ref().is_some_and(|p| p.muted());
         let when = self.current.as_ref().and_then(|c| c.when.clone());
         let (ww0, wh0) = self
             .gfx
@@ -717,8 +730,12 @@ impl App {
         if self_has_photo {
             g.fill_round(toolbar::bar(ww, wh), toolbar::BUTTON / 2.0, patch)?;
             let fg = color(0xffffff, 0.9);
-            for (a, r) in toolbar::buttons(ww, wh) {
-                let (glyph, mirror) = toolbar::glyph(a);
+            for (a, r) in toolbar::buttons(ww, wh, video) {
+                let (glyph, mirror) = match a {
+                    Action::PlayPause if playing => (toolbar::GLYPH_PAUSE, false),
+                    Action::Mute if muted => (toolbar::GLYPH_MUTED, false),
+                    _ => toolbar::glyph(a),
+                };
                 g.icon(glyph, r, 16.0, fg, mirror)?;
             }
             // Previous and next at the sides (none at the ends of the folder).
@@ -816,6 +833,9 @@ impl App {
     /// Show another photo in the same window, which keeps its size (design §3). A prefetched
     /// photo appears at once; otherwise its thumbnail stands in until the worker delivers.
     fn open(&mut self, path: &Path) -> Result<()> {
+        // Leaving a video stops it.
+        self.player = None;
+        let autoplay = std::mem::take(&mut self.autoplay);
         let key = path.to_path_buf();
         let cached = self.sharp_cache.get(&key).cloned();
         let preview = self.thumbs.get(&key).cloned();
@@ -853,7 +873,14 @@ impl App {
             let generation = w.next_generation();
             if !instant {
                 let (bw, bh) = self.screen_box();
-                for kind in [Kind::Preview, Kind::Screen(bw, bh)] {
+                // A local video's pictures come from its player; the preview is the poster.
+                let local_video = is_video(path) && !lumita_media::shell::is_cloud_only(path);
+                let kinds: &[Kind] = if local_video {
+                    &[Kind::Preview]
+                } else {
+                    &[Kind::Preview, Kind::Screen(bw, bh)]
+                };
+                for kind in kinds.iter().cloned() {
                     w.request(Request {
                         generation,
                         path: key.clone(),
@@ -862,9 +889,108 @@ impl App {
                 }
             }
         }
+        if is_video(path) && !lumita_media::shell::is_cloud_only(path) {
+            self.start_player(autoplay)?;
+        }
         self.render_all()?;
         self.request_neighbours_and_thumbs();
         Ok(())
+    }
+
+    /// Start playback of the video on screen (paused unless `play`).
+    fn start_player(&mut self, play: bool) -> Result<()> {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        let (bw, bh) = self.screen_box();
+        let target = self.hwnd.0 as isize;
+        let wake = move || unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_APP_VIDEO,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        };
+        match lumita_media::player::Player::open(&path, bw, bh, wake) {
+            Ok(p) => {
+                if let Some(c) = &mut self.current {
+                    c.size = p.info().display_size();
+                    c.size_known = true;
+                }
+                timing::log(&format!(
+                    "video {}: {:?}, {}",
+                    path.display(),
+                    p.info(),
+                    if p.has_sound() { "sound" } else { "no sound" }
+                ));
+                if play {
+                    p.play();
+                }
+                self.player = Some(p);
+                self.render_overlay()?;
+            }
+            Err(e) => {
+                timing::log(&format!("video {}: {e}", path.display()));
+                self.notice = Some((
+                    "Lumita can't play this video".to_string(),
+                    std::time::Instant::now(),
+                ));
+                self.render_overlay()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The player says a picture is due: show it.
+    fn on_video_frame(&mut self) -> Result<()> {
+        let Some(p) = &self.player else { return Ok(()) };
+        let Some(frame) = p.take_frame() else {
+            return Ok(());
+        };
+        let orientation = p.orientation();
+        let reuse = self.current.as_ref().and_then(|c| c.sharp.clone());
+        let gpu = self
+            .gfx()?
+            .upload_reuse(reuse.as_ref(), &frame.image, orientation)?;
+        let first = self.current.as_ref().is_some_and(|c| !c.settled);
+        if let Some(c) = &mut self.current {
+            c.sharp = Some(gpu);
+            c.settled = true;
+        }
+        if first {
+            self.gfx()?.set_opacity(Layer::Sharp, 1.0)?;
+        }
+        self.render_photo()?;
+        self.gfx()?.commit()
+    }
+
+    /// Play or pause the video on screen.
+    fn toggle_play(&mut self) -> Result<()> {
+        if let Some(p) = &self.player {
+            if p.is_playing() {
+                p.pause();
+            } else {
+                p.play();
+            }
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
+        Ok(())
+    }
+
+    fn toggle_mute(&mut self) -> Result<()> {
+        if let Some(p) = &self.player {
+            p.set_muted(!p.muted());
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the item on screen is a video (its toolbar has playback buttons).
+    fn showing_video(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| is_video(&c.path))
     }
 
     /// Decode the next and previous two photos ahead, and the visible filmstrip thumbnails.
@@ -908,6 +1034,7 @@ impl App {
     /// Results from the decode worker.
     fn on_decoded(&mut self) -> Result<()> {
         let (mut photo_changed, mut strip_changed, mut fade_in) = (false, false, false);
+        let mut start_player = false;
         while let Some(outcome) = self.worker.as_ref().and_then(|w| w.results.try_recv().ok()) {
             let d = match outcome {
                 Ok(d) => d,
@@ -933,6 +1060,10 @@ impl App {
                     None => c.size = guess_size(&gpu),
                 }
                 photo_changed = true;
+                // A cloud video is on this PC now: play it from here.
+                if is_video(&c.path) && self.player.is_none() && c.size_known {
+                    start_player = true;
+                }
                 // A cloud photo is on this PC now: open it for its date and later zooming.
                 if c.photo.is_none() && !is_video(&c.path) && c.size_known {
                     c.photo = self.codec.open(&c.path).ok();
@@ -1013,6 +1144,9 @@ impl App {
         if photo_changed || strip_changed {
             self.gfx()?.commit()?;
         }
+        if start_player {
+            self.start_player(false)?;
+        }
         Ok(())
     }
 
@@ -1047,6 +1181,8 @@ impl App {
                 self.files = files;
                 self.index = i;
             }
+            // A double-click: a video starts playing.
+            self.autoplay = true;
             self.open(&p)?;
             self.sort_by_date();
         }
@@ -1070,6 +1206,8 @@ impl App {
                 self.immersive = !self.immersive;
                 self.update_controls()
             }
+            Action::PlayPause => self.toggle_play(),
+            Action::Mute => self.toggle_mute(),
         }
     }
 
@@ -1442,7 +1580,10 @@ impl App {
                 out.push(toast_rect(ww));
             }
         }
-        if let (Some(_), Some(r)) = (self.zoom, self.photo_rect()) {
+        // A zoomed photo is dragged to pan; a video is clicked to play or pause.
+        if (self.zoom.is_some() || self.player.is_some())
+            && let Some(r) = self.photo_rect()
+        {
             out.push(r);
         }
         out
@@ -1454,7 +1595,7 @@ impl App {
             return false;
         };
         let inside = |r: gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        toolbar::hit(ww, wh, x, y).is_some()
+        toolbar::hit(ww, wh, self.showing_video(), x, y).is_some()
             || toolbar::nav_hit(ww, wh, x, y).is_some()
             || self.filmstrip_band().is_some_and(inside)
             || (self.undo.is_some() && inside(toast_rect(ww)))
@@ -1466,7 +1607,7 @@ impl App {
             .as_ref()
             .map(|g| g.size_dip())
             .unwrap_or((0.0, 0.0));
-        if let Some(a) = toolbar::hit(ww, wh, x, y) {
+        if let Some(a) = toolbar::hit(ww, wh, self.showing_video(), x, y) {
             return self.act(a);
         }
         if let Some(nav) = toolbar::nav_hit(ww, wh, x, y) {
@@ -1483,6 +1624,17 @@ impl App {
             self.index = i;
             let p = self.files[i].clone();
             self.open(&p)?;
+            return Ok(());
+        }
+        // A click on a video plays or pauses it.
+        if self.player.is_some()
+            && let Some(r) = self.photo_rect()
+            && x >= r.left
+            && x < r.right
+            && y >= r.top
+            && y < r.bottom
+        {
+            return self.toggle_play();
         }
         Ok(())
     }
@@ -1625,6 +1777,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
                 app.gfx()?.resize(w, h, dpi)?;
                 app.render_all()?;
+                let (bw, bh) = app.screen_box();
+                if let Some(p) = &app.player {
+                    p.set_size(bw, bh);
+                }
             }
             done
         }
@@ -1684,6 +1840,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             }
             done
         }
+        WM_APP_VIDEO => {
+            app.on_video_frame()?;
+            done
+        }
         WM_APP_SORTED => {
             app.on_sorted()?;
             done
@@ -1732,6 +1892,8 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 }
                 VK_DELETE => app.act(Action::Delete)?,
                 VK_I => app.act(Action::Immersive)?,
+                VK_SPACE => app.toggle_play()?,
+                VK_M => app.toggle_mute()?,
                 VK_Z if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => app.undo_delete()?,
                 _ => {}
             }
