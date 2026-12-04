@@ -759,7 +759,9 @@ pub(crate) mod tests {
         let back = c.decode_bytes(&jpeg).unwrap();
         let colours: std::collections::HashSet<[u8; 3]> = back
             .pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| [p[0], p[1], p[2]])
             .collect();
         assert!(colours.len() > 5000, "only {} colours", colours.len());
