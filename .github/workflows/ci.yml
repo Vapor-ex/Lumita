@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Required by branch protection. Until the first Rust code lands it only confirms the repository builds nothing.
+  # Required by branch protection: format, Clippy, tests and licenses for the workspace.
   check:
     name: check
     runs-on: windows-latest

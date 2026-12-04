@@ -1,0 +1,13 @@
+[package]
+name = "lumita-core"
+description = "Library model: database, identity, change detection, scheduling (no UI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
