@@ -53,7 +53,8 @@ jobs:
           # runner's Visual Studio) need these three; shipping them app-local is allowed by
           # Microsoft's redistribution terms and avoids requiring the VC++ redistributable.
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*d\Microsoft.VC14*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "Visual C++ redistributable folder not found under $vs" }
           foreach ($dll in 'msvcp140', 'vcruntime140', 'vcruntime140_1') { Copy-Item "$($crt.FullName)\$dll.dll" target/release/ }
       - name: Inno Setup
         shell: pwsh
