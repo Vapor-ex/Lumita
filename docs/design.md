@@ -119,7 +119,7 @@ All sizes are in effective pixels (DIP): physical pixels divided by the display'
 1. **Natural size:** `N = (W × H) / s`, so a photo occupies the same physical size it would at 100% scaling. A 64 × 64 image on a 4K screen at 200% is 64 × 64 DIP (128 × 128 physical), not a dot.
 2. **Too large:** if `N` does not fit in `0.65 · A` (tunable between 0.5 and 0.7), scale down to fit it.
 3. **Too small:** the **minimum display size** is a short side of `max(160 DIP, 0.25 · A.shortSide)`. Smaller photos are enlarged to it. Enlargement of more than 4× is shown with nearest-neighbor scaling (crisp pixels), below that with high-quality filtering.
-4. **Zoom range:** zooming out stops at the larger of "fit in window" and the minimum display size; you cannot shrink a photo to a dot. Zooming in goes up to 800% of the photo's pixels. Zoom follows the pointer (scroll wheel, pinch, keyboard) and snaps briefly at "fit" and "100%".
+4. **Zoom range:** zooming out stops at the opening size or "fit in window", whichever is smaller, and never below the minimum display size unless the window itself is smaller; you cannot shrink a photo to a dot, and you can always return to the size it opened at. When the minimum display size and the cap conflict (extreme panoramas), the cap wins so the photo stays on screen. Zooming in goes up to 800% of the photo's pixels. Zoom follows the pointer (scroll wheel, pinch, keyboard) and snaps briefly at "fit" and "100%".
 5. **Window size on open:** the photo's display size plus room for the filmstrip and toolbar, centered on the monitor under the pointer. After that the window keeps its size ([§3](#3-process-and-window-lifecycle)).
 
 ### 5.2 Progressive display

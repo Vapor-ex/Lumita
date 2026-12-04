@@ -37,3 +37,4 @@ Decisions made while designing Lumita, newest last.
 | 26 | GPU device on a worker thread, cloaked first frame, minimum-power GPU | First pixels 122–127 ms median; no empty frame; the discrete GPU stays asleep |
 | 27 | Index keyed by NTFS file ID | The unprivileged change journal has no file names |
 | 28 | Open items: frost that stays while unfocused; Default apps onboarding without a one-click button | Found in the spike |
+| 29 | Zoom out stops at the opening size or fit, whichever is smaller; the cap wins over the minimum display size | "The larger of fit and minimum" would make a photo smaller than the window unable to return to its opening size (#15) |
