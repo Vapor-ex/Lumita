@@ -12,6 +12,7 @@ use lumita_render::display;
 use lumita_render::filmstrip::{self, Budget};
 use lumita_render::gfx::{self, Gfx, GpuPhoto, Layer, Parts, color, rect};
 use lumita_render::sizing::{Display, Rules, Size, Sizing};
+use lumita_render::toolbar::{self, Action};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -32,6 +33,9 @@ const THUMB_PX: u32 = 160;
 const THUMB_BUDGET: u64 = 64 * 1024 * 1024;
 
 const TIMER_SETTLE: usize = 1;
+const TIMER_IDLE: usize = 2;
+/// How long the "Deleted" toast offers Undo.
+const TOAST_SECS: f32 = 6.0;
 /// Cross-fade from the embedded preview to the sharp photo (design §5.2).
 const CROSS_FADE: f64 = 0.15;
 
@@ -68,6 +72,12 @@ pub struct App {
     thumbs: Budget<PathBuf, GpuPhoto>,
     /// Thumbnails already requested, so scrolling doesn't ask twice.
     thumbs_requested: HashMap<PathBuf, ()>,
+    last_move: std::time::Instant,
+    controls_shown: bool,
+    immersive: bool,
+    /// The last delete, for Undo (toast or Ctrl+Z), and when it happened.
+    undo: Option<(Vec<lumita_core::delete::Deleted>, std::time::Instant)>,
+    originals: Option<lumita_core::originals::Originals>,
 }
 
 /// The display the window is on, for sizing.
@@ -175,6 +185,12 @@ impl App {
                 sharp_cache: Budget::new(filmstrip::BUDGET_BYTES),
                 thumbs: Budget::new(THUMB_BUDGET),
                 thumbs_requested: HashMap::new(),
+                last_move: std::time::Instant::now(),
+                controls_shown: true,
+                immersive: false,
+                undo: None,
+                originals: lumita_core::originals::Originals::default_dir()
+                    .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
             });
             let title = HSTRING::from("Lumita");
             let hwnd = CreateWindowExW(
@@ -280,6 +296,7 @@ impl App {
                 w.set_display_profile(display::color_profile(monitor));
             }
             app.request_neighbours_and_thumbs();
+            SetTimer(Some(hwnd), TIMER_IDLE, 250, None);
             Ok(app)
         }
     }
@@ -420,6 +437,11 @@ impl App {
         let hover = self.hover;
         let n = self.files.len();
         let index = self.index;
+        let toast = self
+            .undo
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() < TOAST_SECS);
+        let self_has_photo = self.current.is_some();
         let (ww0, wh0) = self
             .gfx
             .as_ref()
@@ -488,6 +510,52 @@ impl App {
                     None => g.fill_round(*r, layout::RADIUS_SMALL, color(0x3a3a3a, 0.9))?,
                 }
             }
+        }
+        // Floating toolbar (design §5.4): rotate left/right, delete, info, immersive.
+        let (_, wh) = g.size_dip();
+        if self_has_photo {
+            g.fill_round(toolbar::bar(ww, wh), toolbar::BUTTON / 2.0, patch)?;
+            let fg = color(0xffffff, 0.9);
+            for (a, r) in toolbar::buttons(ww, wh) {
+                let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                match a {
+                    Action::RotateLeft | Action::RotateRight => {
+                        // A page outline with a turn arrow on the side it turns to.
+                        let d = if a == Action::RotateRight { 1.0 } else { -1.0 };
+                        g.line((cx - 5.0, cy - 2.0), (cx + 5.0, cy - 2.0), fg, 1.2)?;
+                        g.line((cx + 5.0, cy - 2.0), (cx + 5.0, cy + 7.0), fg, 1.2)?;
+                        g.line((cx + 5.0, cy + 7.0), (cx - 5.0, cy + 7.0), fg, 1.2)?;
+                        g.line((cx - 5.0, cy + 7.0), (cx - 5.0, cy - 2.0), fg, 1.2)?;
+                        g.line((cx - 4.0 * d, cy - 7.0), (cx + 4.0 * d, cy - 7.0), fg, 1.2)?;
+                        g.line((cx + 4.0 * d, cy - 7.0), (cx + 1.5 * d, cy - 9.5), fg, 1.2)?;
+                        g.line((cx + 4.0 * d, cy - 7.0), (cx + 1.5 * d, cy - 4.5), fg, 1.2)?;
+                    }
+                    Action::Delete => {
+                        g.line((cx - 6.0, cy - 5.0), (cx + 6.0, cy - 5.0), fg, 1.2)?;
+                        g.line((cx - 2.0, cy - 7.0), (cx + 2.0, cy - 7.0), fg, 1.2)?;
+                        g.line((cx - 4.5, cy - 5.0), (cx - 3.5, cy + 7.0), fg, 1.2)?;
+                        g.line((cx + 4.5, cy - 5.0), (cx + 3.5, cy + 7.0), fg, 1.2)?;
+                        g.line((cx - 3.5, cy + 7.0), (cx + 3.5, cy + 7.0), fg, 1.2)?;
+                    }
+                    Action::Info => {
+                        g.fill_round(gfx::rect(cx - 1.2, cy - 7.0, cx + 1.2, cy - 4.6), 1.2, fg)?;
+                        g.line((cx, cy - 2.0), (cx, cy + 7.0), fg, 1.6)?;
+                    }
+                    Action::Immersive => {
+                        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                            let (x, y) = (cx + 6.0 * sx, cy + 6.0 * sy);
+                            g.line((x, y), (x - 4.0 * sx, y), fg, 1.2)?;
+                            g.line((x, y), (x, y - 4.0 * sy), fg, 1.2)?;
+                        }
+                    }
+                }
+            }
+        }
+        // "Deleted · Undo" toast (design §5.7).
+        if toast {
+            let t = toast_rect(ww);
+            g.fill_round(t, 18.0, color(0x202020, 0.88))?;
+            g.text("Deleted  ·  Undo", t, 14.0, color(0xffffff, 0.95))?;
         }
         g.end(Layer::Overlay)
     }
@@ -703,6 +771,180 @@ impl App {
         Ok(())
     }
 
+    fn act(&mut self, a: Action) -> Result<()> {
+        match a {
+            Action::RotateLeft => self.rotate(-1),
+            Action::RotateRight => self.rotate(1),
+            Action::Delete => self.delete_current(),
+            // The info panel arrives with #24.
+            Action::Info => Ok(()),
+            Action::Immersive => {
+                self.immersive = !self.immersive;
+                self.update_controls()
+            }
+        }
+    }
+
+    /// Lossless rotate, saved in place; the original is kept for 30 days (design §5.6).
+    fn rotate(&mut self, quarter_turns: i32) -> Result<()> {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        let Some(originals) = &self.originals else {
+            return Ok(());
+        };
+        match lumita_core::originals::rotate(originals, &path, quarter_turns) {
+            Ok(_) => {
+                self.sharp_cache.remove(&path);
+                self.thumbs.remove(&path);
+                self.thumbs_requested.remove(&path);
+                self.open(&path)
+            }
+            Err(e) => {
+                // HEIC (until #18), RAW and video cannot be rotated losslessly yet.
+                timing::log(&format!("rotate {}: {e:?}", path.display()));
+                Ok(())
+            }
+        }
+    }
+
+    fn ask(&self, text: &str) -> bool {
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(text),
+                &HSTRING::from("Lumita"),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+
+    fn tell(&self, text: &str) {
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(text),
+                &HSTRING::from("Lumita"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    /// Delete to the Recycle Bin with the Live Photo partner; no confirmation, an Undo toast
+    /// instead; ask only where there is no Recycle Bin (design §5.7).
+    fn delete_current(&mut self) -> Result<()> {
+        use lumita_core::delete::{self, Bin};
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        if delete::recycle_bin_for(&path) == Bin::Missing
+            && !self.ask(
+                "This drive has no Recycle Bin, so the photo will be deleted permanently.\n\nDelete it?",
+            )
+        {
+            return Ok(());
+        }
+        if !self.settings.cloud_delete_notice_shown
+            && let Some(provider) = delete::cloud_provider(&path)
+        {
+            self.tell(&format!(
+                "This photo is in a {provider} folder. Deleting it here also deletes it from \
+                 {provider} and your other devices.\n\nYou can restore it from the Recycle Bin."
+            ));
+            self.settings.cloud_delete_notice_shown = true;
+            if let Some(p) = &self.settings_path {
+                let _ = self.settings.save(p);
+            }
+        }
+        let mut paths = vec![path.clone()];
+        if let Some(partner) = delete::live_photo_partner(&path) {
+            paths.push(partner);
+        }
+        let result = delete::delete(&paths, Some(self.hwnd))?;
+        if result.deleted.is_empty() {
+            return Ok(()); // declined or failed: nothing changed
+        }
+        for p in &paths {
+            self.sharp_cache.remove(p);
+            self.thumbs.remove(p);
+        }
+        self.files.retain(|f| !paths.contains(f));
+        self.undo = Some((result.deleted, std::time::Instant::now()));
+        if self.files.is_empty() {
+            self.current = None;
+            return self.render_all();
+        }
+        // The viewer moves on straight away: the next photo, or the previous at the end.
+        self.index = self.index.min(self.files.len() - 1);
+        let next = self.files[self.index].clone();
+        self.open(&next)
+    }
+
+    fn undo_delete(&mut self) -> Result<()> {
+        let Some((deleted, _)) = self.undo.take() else {
+            return Ok(());
+        };
+        lumita_core::delete::undo(&deleted, Some(self.hwnd))?;
+        let Some(first) = deleted.first().map(|d| d.original.clone()) else {
+            return Ok(());
+        };
+        if let Ok((files, i)) = lumita_core::folder::listing(&first) {
+            self.files = files;
+            self.index = i;
+        }
+        self.open(&first)
+    }
+
+    fn pointer_moved(&mut self) -> Result<()> {
+        self.last_move = std::time::Instant::now();
+        self.immersive = false;
+        self.update_controls()
+    }
+
+    fn idle_tick(&mut self) -> Result<()> {
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed().as_secs_f32() >= TOAST_SECS)
+        {
+            self.undo = None;
+            self.render_overlay()?;
+            self.gfx()?.commit()?;
+        }
+        self.update_controls()
+    }
+
+    /// Fade the controls in or out (auto-hide after 2 s, immersive mode; design §5.4).
+    fn update_controls(&mut self) -> Result<()> {
+        let over = {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(self.hwnd, &mut pt);
+            }
+            let s = self.gfx.as_ref().map(|g| g.scale()).unwrap_or(1.0);
+            let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+            let (ww, _) = self
+                .gfx
+                .as_ref()
+                .map(|g| g.size_dip())
+                .unwrap_or((0.0, 0.0));
+            let inside = |r: gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+            self.hover.is_some()
+                || inside(chrome::caption_patch(ww))
+                || self.interactive_areas().into_iter().any(inside)
+        };
+        let idle = self.last_move.elapsed().as_secs_f32();
+        let show = toolbar::controls_visible(idle, over, self.immersive) || self.undo.is_some();
+        if show != self.controls_shown {
+            self.controls_shown = show;
+            let (a, b) = if show { (0.0, 1.0) } else { (1.0, 0.0) };
+            self.gfx()?.fade(Layer::Overlay, a, b, 0.25)?;
+            self.gfx()?.commit()?;
+        }
+        Ok(())
+    }
+
     fn step(&mut self, delta: isize) -> Result<()> {
         if self.files.is_empty() {
             return Ok(());
@@ -778,6 +1020,13 @@ impl App {
         // The filmstrip takes clicks. A zoomed photo is dragged to pan; at rest, the photo drags
         // the window like the backdrop.
         let mut out: Vec<gfx::Rect> = self.filmstrip_band().into_iter().collect();
+        if let Some(g) = &self.gfx {
+            let (ww, wh) = g.size_dip();
+            out.push(toolbar::bar(ww, wh));
+            if self.undo.is_some() {
+                out.push(toast_rect(ww));
+            }
+        }
         if let (Some(_), Some(r)) = (self.zoom, self.photo_rect()) {
             out.push(r);
         }
@@ -790,6 +1039,13 @@ impl App {
             .as_ref()
             .map(|g| g.size_dip())
             .unwrap_or((0.0, 0.0));
+        if let Some(a) = toolbar::hit(ww, wh, x, y) {
+            return self.act(a);
+        }
+        let t = toast_rect(ww);
+        if self.undo.is_some() && x >= t.left && x < t.right && y >= t.top && y < t.bottom {
+            return self.undo_delete();
+        }
         let top = wh - filmstrip::FROM_BOTTOM;
         if let Some(i) = filmstrip::hit(self.files.len(), self.index as f32, ww, top, x, y)
             && i != self.index
@@ -877,6 +1133,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             Ok(Some(LRESULT(app.hit(x, y).code() as isize)))
         }
         WM_NCMOUSEMOVE => {
+            app.pointer_moved()?;
             let hover = Hit::from_code(wp.0 as u32);
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -969,6 +1226,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             None => Ok(None),
         },
         WM_MOUSEMOVE => {
+            app.pointer_moved()?;
             if let Some(((sx, sy), (px, py))) = app.drag {
                 let (x, y) = dip_from_lparam(hwnd, lp, false);
                 app.pan = (px + x - sx, py + y - sy);
@@ -1012,8 +1270,23 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 VK_LEFT => app.step(-1)?,
                 // Until settings have a UI: F switches frost and clear (saved).
                 VK_F => app.toggle_backdrop()?,
+                VK_R => {
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    app.act(if shift {
+                        Action::RotateLeft
+                    } else {
+                        Action::RotateRight
+                    })?
+                }
+                VK_DELETE => app.act(Action::Delete)?,
+                VK_I => app.act(Action::Immersive)?,
+                VK_Z if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => app.undo_delete()?,
                 _ => {}
             }
+            done
+        }
+        WM_TIMER if wp.0 == TIMER_IDLE => {
+            app.idle_tick()?;
             done
         }
         WM_TIMER if wp.0 == TIMER_SETTLE => {
@@ -1036,4 +1309,9 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
         WM_ERASEBKGND => Ok(Some(LRESULT(1))),
         _ => Ok(None),
     }
+}
+
+/// The "Deleted · Undo" toast, top center (DIP).
+fn toast_rect(width: f32) -> gfx::Rect {
+    gfx::rect(width / 2.0 - 110.0, 16.0, width / 2.0 + 110.0, 52.0)
 }

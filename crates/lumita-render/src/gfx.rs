@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, Result};
@@ -135,6 +136,9 @@ pub struct Gfx {
     pub height: u32,
     pub dpi: f32,
     shadow: Option<(Rect, f32, ID2D1Effect)>,
+    /// DirectWrite, created on first use (the viewer's first frame has no text).
+    text_formats: Vec<(u32, IDWriteTextFormat)>,
+    dwrite: Option<IDWriteFactory>,
 }
 
 impl Gfx {
@@ -160,6 +164,8 @@ impl Gfx {
                 height,
                 dpi,
                 shadow: None,
+                text_formats: Vec::new(),
+                dwrite: None,
             };
             for _ in 0..LAYERS {
                 let visual = g.dcomp.CreateVisual()?;
@@ -464,6 +470,54 @@ impl Gfx {
                     D2D1_COMPOSITE_MODE_SOURCE_OVER,
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Draw one line of text centered in `r` (Segoe UI Variable, `size` DIP).
+    pub fn text(&mut self, s: &str, r: Rect, size: f32, c: Color) -> Result<()> {
+        let key = (size * 10.0) as u32;
+        if !self.text_formats.iter().any(|(k, _)| *k == key) {
+            if self.dwrite.is_none() {
+                self.dwrite = Some(unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? });
+            }
+            let f = self
+                .dwrite
+                .as_ref()
+                .ok_or(windows::Win32::Foundation::E_FAIL)?;
+            let format = unsafe {
+                let format = f.CreateTextFormat(
+                    windows::core::w!("Segoe UI Variable Text"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    windows::core::w!(""),
+                )?;
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                format
+            };
+            self.text_formats.push((key, format));
+        }
+        let format = self
+            .text_formats
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, f)| f.clone())
+            .ok_or(windows::Win32::Foundation::E_FAIL)?;
+        let brush = self.brush(c)?;
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            self.dc.DrawText(
+                &wide,
+                &format,
+                &r,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
         Ok(())
     }

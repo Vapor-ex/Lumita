@@ -15,12 +15,15 @@ pub enum Backdrop {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub backdrop: Backdrop,
+    /// The one-time "deleting here also deletes from the cloud" notice was shown (design §5.7).
+    pub cloud_delete_notice_shown: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             backdrop: Backdrop::Frost,
+            cloud_delete_notice_shown: false,
         }
     }
 }
@@ -40,6 +43,7 @@ impl Settings {
             match (k.trim(), v.trim()) {
                 ("backdrop", "frost") => s.backdrop = Backdrop::Frost,
                 ("backdrop", "clear") => s.backdrop = Backdrop::Clear,
+                ("cloud_delete_notice_shown", v) => s.cloud_delete_notice_shown = v == "true",
                 _ => {}
             }
         }
@@ -51,7 +55,10 @@ impl Settings {
             Backdrop::Frost => "frost",
             Backdrop::Clear => "clear",
         };
-        format!("# Lumita settings\nbackdrop = {backdrop}\n")
+        format!(
+            "# Lumita settings\nbackdrop = {backdrop}\ncloud_delete_notice_shown = {}\n",
+            self.cloud_delete_notice_shown
+        )
     }
 
     /// Missing or unreadable file: defaults.
@@ -80,11 +87,14 @@ mod tests {
     fn round_trip_and_defaults() {
         let s = Settings {
             backdrop: Backdrop::Clear,
+            cloud_delete_notice_shown: true,
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(
-            Settings::parse("garbage\nbackdrop = sparkly\n backdrop=clear "),
+            Settings::parse(
+                "garbage\nbackdrop = sparkly\n backdrop=clear \ncloud_delete_notice_shown=true"
+            ),
             s
         );
     }
@@ -96,6 +106,7 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default());
         let s = Settings {
             backdrop: Backdrop::Clear,
+            ..Default::default()
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
