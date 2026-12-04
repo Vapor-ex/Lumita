@@ -340,6 +340,24 @@ impl Gfx {
         Ok(())
     }
 
+    /// Outline a rounded rectangle (the stroke is centered on `r`'s edge).
+    pub fn stroke_round(&self, r: Rect, radius: f32, c: Color, width: f32) -> Result<()> {
+        let b = self.brush(c)?;
+        unsafe {
+            self.dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &b,
+                width,
+                None,
+            );
+        }
+        Ok(())
+    }
+
     pub fn line(&self, a: (f32, f32), b: (f32, f32), c: Color, width: f32) -> Result<()> {
         let br = self.brush(c)?;
         unsafe {
@@ -476,7 +494,34 @@ impl Gfx {
 
     /// Draw one line of text centered in `r` (Segoe UI Variable, `size` DIP).
     pub fn text(&mut self, s: &str, r: Rect, size: f32, c: Color) -> Result<()> {
-        let key = (size * 10.0) as u32;
+        self.draw_text(s, r, size, c, false)
+    }
+
+    /// Draw a Windows system icon (Segoe Fluent Icons, with Segoe MDL2 Assets as the fallback
+    /// on systems without it) centered in `r`; `mirror` flips it left to right.
+    pub fn icon(&mut self, glyph: char, r: Rect, size: f32, c: Color, mirror: bool) -> Result<()> {
+        if mirror {
+            let cx = (r.left + r.right) / 2.0;
+            unsafe {
+                self.dc.SetTransform(&Matrix3x2 {
+                    M11: -1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: 2.0 * cx,
+                    M32: 0.0,
+                });
+            }
+        }
+        let drawn = self.draw_text(glyph.encode_utf8(&mut [0; 4]), r, size, c, true);
+        if mirror {
+            unsafe { self.dc.SetTransform(&Matrix3x2::identity()) };
+        }
+        drawn
+    }
+
+    fn draw_text(&mut self, s: &str, r: Rect, size: f32, c: Color, icons: bool) -> Result<()> {
+        let key = (size * 10.0) as u32 | if icons { 1 << 31 } else { 0 };
         if !self.text_formats.iter().any(|(k, _)| *k == key) {
             if self.dwrite.is_none() {
                 self.dwrite = Some(unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? });
@@ -485,9 +530,16 @@ impl Gfx {
                 .dwrite
                 .as_ref()
                 .ok_or(windows::Win32::Foundation::E_FAIL)?;
+            let family = if !icons {
+                windows::core::w!("Segoe UI Variable Text")
+            } else if has_font(f, windows::core::w!("Segoe Fluent Icons")) {
+                windows::core::w!("Segoe Fluent Icons")
+            } else {
+                windows::core::w!("Segoe MDL2 Assets")
+            };
             let format = unsafe {
                 let format = f.CreateTextFormat(
-                    windows::core::w!("Segoe UI Variable Text"),
+                    family,
                     None,
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -553,5 +605,19 @@ impl Gfx {
             let v: IDCompositionVisual3 = self.surfaces[layer as usize].visual.cast()?;
             v.SetOpacity2(value)
         }
+    }
+}
+
+/// Whether a font family is installed.
+fn has_font(f: &IDWriteFactory, family: windows::core::PCWSTR) -> bool {
+    unsafe {
+        let mut fonts = None;
+        if f.GetSystemFontCollection(&mut fonts, false).is_err() {
+            return false;
+        }
+        let (mut index, mut exists) = (0, windows::core::BOOL(0));
+        fonts.is_some_and(|c| {
+            c.FindFamilyName(family, &mut index, &mut exists).is_ok() && exists.as_bool()
+        })
     }
 }

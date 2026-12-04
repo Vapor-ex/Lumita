@@ -25,6 +25,51 @@ pub const FROM_BOTTOM: f32 = 132.0;
 /// Controls fade out after this long without pointer movement.
 pub const IDLE_SECS: f32 = 2.0;
 
+/// The icon for each action (Segoe Fluent Icons code points) and whether it is drawn mirrored:
+/// rotate left is the rotate-right arrow flipped.
+pub fn glyph(a: Action) -> (char, bool) {
+    match a {
+        Action::RotateLeft => ('\u{E7AD}', true),
+        Action::RotateRight => ('\u{E7AD}', false),
+        Action::Delete => ('\u{E74D}', false),
+        Action::Info => ('\u{E946}', false),
+        Action::Immersive => ('\u{E740}', false),
+    }
+}
+
+/// Previous and next: round buttons at the left and right edges, vertically centered on the
+/// photo area, shown with the other controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    Previous,
+    Next,
+}
+
+pub const CHEVRON_LEFT: char = '\u{E76B}';
+pub const CHEVRON_RIGHT: char = '\u{E76C}';
+
+/// The previous and next buttons (DIP).
+pub fn nav_buttons(width: f32, height: f32) -> [(Nav, Rect); 2] {
+    let a = crate::chrome::photo_area(width, height);
+    let cy = (a.top + a.bottom) / 2.0;
+    let (inset, r) = (12.0, BUTTON / 2.0);
+    [
+        (Nav::Previous, rect(inset, cy - r, inset + BUTTON, cy + r)),
+        (
+            Nav::Next,
+            rect(width - inset - BUTTON, cy - r, width - inset, cy + r),
+        ),
+    ]
+}
+
+/// The previous or next button under `(x, y)`.
+pub fn nav_hit(width: f32, height: f32, x: f32, y: f32) -> Option<Nav> {
+    nav_buttons(width, height)
+        .into_iter()
+        .find(|(_, r)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+        .map(|(n, _)| n)
+}
+
 /// The toolbar's pill (DIP).
 pub fn bar(width: f32, height: f32) -> Rect {
     let w = BUTTON * ACTIONS.len() as f32 + 20.0;
@@ -78,6 +123,20 @@ mod tests {
             assert_eq!(hit(1000.0, 800.0, x, y), Some(a));
         }
         assert_eq!(hit(1000.0, 800.0, 10.0, 10.0), None);
+    }
+
+    #[test]
+    fn nav_buttons_sit_at_the_sides() {
+        let [(p, l), (n, r)] = nav_buttons(1000.0, 800.0);
+        assert_eq!((p, n), (Nav::Previous, Nav::Next));
+        assert!(l.right < 100.0 && r.left > 900.0);
+        let mid = |r: Rect| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+        assert_eq!(
+            nav_hit(1000.0, 800.0, mid(l).0, mid(l).1),
+            Some(Nav::Previous)
+        );
+        assert_eq!(nav_hit(1000.0, 800.0, mid(r).0, mid(r).1), Some(Nav::Next));
+        assert_eq!(nav_hit(1000.0, 800.0, 500.0, 400.0), None);
     }
 
     #[test]

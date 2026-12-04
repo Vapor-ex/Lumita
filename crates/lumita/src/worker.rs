@@ -16,6 +16,8 @@ pub enum Kind {
     Preview,
     /// Screen-size decode fitting `w × h` physical pixels.
     Screen(u32, u32),
+    /// The whole photo at full resolution (capped at the GPU's texture limit), for zooming in.
+    Full,
     /// Filmstrip thumbnail fitting `n × n` (videos: the poster frame).
     Thumb(u32),
     /// A video's frame strip: `tiles` frames fitting `px × px`, each sent back as a `StripFrame`.
@@ -24,6 +26,9 @@ pub enum Kind {
     /// One frame of a strip: its place and its time (milliseconds).
     StripFrame { i: usize, of: usize, ms: u64 },
 }
+
+/// The largest texture side every Direct3D 11 GPU supports.
+const FULL_MAX: u32 = 16384;
 
 /// Whether `path` is a video (by extension).
 pub fn is_video(path: &std::path::Path) -> bool {
@@ -101,7 +106,8 @@ fn decode_video(req: &Request) -> Vec<Decoded> {
                 )
             })
             .collect(),
-        Kind::StripFrame { .. } => Vec::new(),
+        // Videos are not zoomed (the poster frame stands in until playback, #20).
+        Kind::Full | Kind::StripFrame { .. } => Vec::new(),
     }
 }
 
@@ -149,6 +155,7 @@ impl Worker {
                             .map(Ok)
                             .unwrap_or_else(|| codec.decode_scaled(&photo, 320, 320)),
                         Kind::Screen(w, h) => codec.decode_screen(&photo, w, h),
+                        Kind::Full => codec.decode_scaled(&photo, FULL_MAX, FULL_MAX),
                         Kind::Thumb(n) => codec
                             .embedded_preview(&photo)
                             .map(Ok)
