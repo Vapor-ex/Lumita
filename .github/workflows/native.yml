@@ -1,0 +1,68 @@
+name: Native libraries
+
+# Builds the native libraries from vcpkg.json (libheif, libde265, Kvazaar, LibRaw, FFmpeg) and
+# checks the license policy. Built packages are cached, so only changed libraries rebuild.
+on:
+  push:
+    branches: [main]
+    paths: [vcpkg.json, scripts/check_native_licenses.py, .github/workflows/native.yml]
+  pull_request:
+    paths: [vcpkg.json, scripts/check_native_licenses.py, .github/workflows/native.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vcpkg:
+    name: vcpkg
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-archives
+      VCPKG_DISABLE_METRICS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - name: vcpkg at the manifest's baseline
+        shell: bash
+        run: |
+          baseline=$(python -c "import json; print(json.load(open('vcpkg.json'))['builtin-baseline'])")
+          git clone -q https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          git -C "$RUNNER_TEMP/vcpkg" checkout -q "$baseline"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+      - uses: actions/cache@v4
+        with:
+          path: .vcpkg-archives
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+      - name: Build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .vcpkg-archives | Out-Null
+          & "$env:RUNNER_TEMP\vcpkg\vcpkg.exe" install --triplet x64-windows
+      - name: License policy
+        run: python scripts/check_native_licenses.py vcpkg_installed/x64-windows --collect licenses
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-licenses
+          path: licenses
+      # The built libraries, for local development without building FFmpeg (see docs/plan.md).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-x64-windows
+          path: |
+            vcpkg_installed/x64-windows/bin
+            vcpkg_installed/x64-windows/lib
+            vcpkg_installed/x64-windows/include
+            vcpkg_installed/x64-windows/share
+          retention-days: 30
+      - name: Build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vcpkg-logs
+          path: ${{ runner.temp }}/vcpkg/buildtrees/**/*.log

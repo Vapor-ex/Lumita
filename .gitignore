@@ -24,3 +24,6 @@ Thumbs.db
 
 # Spike build output
 /spikes/target
+
+# vcpkg (native libraries)
+/vcpkg_installed
