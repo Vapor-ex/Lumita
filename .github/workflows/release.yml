@@ -52,7 +52,7 @@ jobs:
           # Lumita.exe links the C runtime statically, but the vcpkg DLLs (built with /MD by this
           # runner's Visual Studio) need these three; shipping them app-local is allowed by
           # Microsoft's redistribution terms and avoids requiring the VC++ redistributable.
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installerswhere.exe" -latest -property installationPath
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*d\Microsoft.VC14*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
           foreach ($dll in 'msvcp140', 'vcruntime140', 'vcruntime140_1') { Copy-Item "$($crt.FullName)\$dll.dll" target/release/ }
       - name: Inno Setup
