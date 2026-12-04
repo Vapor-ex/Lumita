@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon/lumita-256.png" width="128" alt="Lumita icon: a glass filmstrip"></p>
+
 <h1 align="center">Lumita</h1>
 
 <p align="center">
