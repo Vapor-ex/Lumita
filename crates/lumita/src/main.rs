@@ -10,6 +10,7 @@
 mod app;
 mod instance;
 mod timing;
+mod worker;
 
 use std::path::PathBuf;
 use std::time::Duration;
