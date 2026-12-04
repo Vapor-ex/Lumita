@@ -1,0 +1,93 @@
+name: Release
+
+# Builds the installer and a portable zip on version tags (v*), with checksums and signed build
+# provenance (docs/design.md §14). Also runs on pull requests that touch packaging, to prove the
+# installer still builds (no release then).
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [packaging/**, .github/workflows/release.yml, .cargo/**]
+  workflow_dispatch:
+
+permissions:
+  contents: write       # create the release
+  id-token: write       # sign the build provenance (Sigstore)
+  attestations: write   # publish the attestation
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        id: v
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-ci"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: cargo build --release -p lumita --locked
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc /Qp "/DAppVersion=${{ steps.v.outputs.version }}" "/DSourceDir=$PWD\target\release" packaging\lumita.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item packaging\Output\*.exe .
+      - name: Portable zip and checksums
+        shell: pwsh
+        run: |
+          $v = '${{ steps.v.outputs.version }}'
+          $out = "Lumita-$v-portable-x64"
+          New-Item -ItemType Directory $out | Out-Null
+          Copy-Item target/release/Lumita.exe, README.md, LICENSE $out
+          Compress-Archive -Path "$out/*" -DestinationPath "$out.zip"
+          Get-FileHash "Lumita-$v-setup-x64.exe", "$out.zip" -Algorithm SHA256 |
+            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
+            Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push'
+        with:
+          name: lumita-installer
+          path: |
+            Lumita-*-setup-x64.exe
+            Lumita-*-portable-x64.zip
+            SHA256SUMS.txt
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            Lumita-*-setup-x64.exe
+            Lumita-*-portable-x64.zip
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          prerelease: true
+          generate_release_notes: true
+          body: |
+            ## Install
+
+            Download **`Lumita-${{ steps.v.outputs.version }}-setup-x64.exe`** and run it. It installs for your account only (no administrator rights), adds Lumita to "Open with" and to Settings → Default apps, and never starts with Windows. At the end it offers to open Settings so you can choose Lumita for photos.
+
+            Or use the portable zip: unzip anywhere and run `Lumita.exe` (no file associations).
+
+            ## Verify your download
+
+            ```
+            gh attestation verify Lumita-${{ steps.v.outputs.version }}-setup-x64.exe -R Vapor-ex/Lumita
+            ```
+
+            Or compare the SHA-256 hash with `SHA256SUMS.txt`. The installer is not code-signed yet, so SmartScreen may warn.
+          files: |
+            Lumita-*-setup-x64.exe
+            Lumita-*-portable-x64.zip
+            SHA256SUMS.txt

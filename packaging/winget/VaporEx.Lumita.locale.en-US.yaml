@@ -1,0 +1,23 @@
+# winget manifest template (default locale). See VaporEx.Lumita.installer.yaml.
+PackageIdentifier: VaporEx.Lumita
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Vapor-ex
+PublisherUrl: https://github.com/Vapor-ex
+PublisherSupportUrl: https://github.com/Vapor-ex/Lumita/issues
+PackageName: Lumita Photos
+PackageUrl: https://github.com/Vapor-ex/Lumita
+License: MIT
+LicenseUrl: https://github.com/Vapor-ex/Lumita/blob/main/LICENSE
+ShortDescription: A calm, local photo viewer and library for Windows.
+Description: |-
+  Lumita opens photos instantly in a borderless, frosted viewer with a filmstrip of the folder,
+  and (from 0.2) a local library with years, months and collections. HEIC without paid extensions.
+  No cloud, no account, no background process.
+Tags:
+  - photos
+  - photo-viewer
+  - image-viewer
+  - heic
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

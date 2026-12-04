@@ -1,0 +1,35 @@
+# winget manifest template (installer). Filled in at release: PackageVersion, InstallerUrl,
+# InstallerSha256 (from SHA256SUMS.txt). Submit with: wingetcreate update VaporEx.Lumita ...
+PackageIdentifier: VaporEx.Lumita
+PackageVersion: 0.1.0
+InstallerLocale: en-US
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.22000.0
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+UpgradeBehavior: install
+FileExtensions:
+  - jpg
+  - jpeg
+  - png
+  - gif
+  - bmp
+  - tif
+  - tiff
+  - webp
+  - heic
+  - heif
+  - avif
+  - dng
+  - mp4
+  - mov
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Vapor-ex/Lumita/releases/download/v0.1.0/Lumita-0.1.0-setup-x64.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.9.0

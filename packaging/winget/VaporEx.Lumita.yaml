@@ -1,0 +1,6 @@
+# winget manifest template (version). See VaporEx.Lumita.installer.yaml.
+PackageIdentifier: VaporEx.Lumita
+PackageVersion: 0.1.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.9.0
