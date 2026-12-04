@@ -4,7 +4,6 @@
 
 use std::path::Path;
 
-use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::D2D::IWICImagingFactory2;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -87,7 +86,7 @@ pub struct Photo {
     pub container: Container,
     /// Embedded ICC profile; `None` means sRGB.
     profile: Option<IWICColorContext>,
-    /// For RAW: the embedded JPEG that `frame` reads from memory (must outlive it).
+    /// The file (for RAW: its embedded JPEG) that `frame` reads from memory (must outlive it).
     _bytes: Option<Vec<u8>>,
 }
 
@@ -170,11 +169,18 @@ impl Codec {
         if crate::raw::is_raw(path) {
             return self.open_raw(path);
         }
+        // Read the file into memory and decode from there, so Lumita never holds the file open:
+        // rotating, deleting or another app saving the photo would otherwise fail with a sharing
+        // violation while it is on screen.
+        let bytes = std::fs::read(path).map_err(|e| {
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string())
+        })?;
         unsafe {
-            let dec = self.f.CreateDecoderFromFilename(
-                &HSTRING::from(path.as_os_str()),
-                None,
-                GENERIC_READ,
+            let stream = self.f.CreateStream()?;
+            stream.InitializeFromMemory(&bytes)?;
+            let dec = self.f.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
                 WICDecodeMetadataCacheOnDemand,
             )?;
             let container = Container::from_guid(dec.GetContainerFormat()?);
@@ -191,8 +197,38 @@ impl Codec {
                 orientation,
                 container,
                 profile,
-                _bytes: None,
+                // The stream reads from this buffer; moving the Vec keeps its heap allocation.
+                _bytes: Some(bytes),
             })
+        }
+    }
+
+    /// The EXIF date taken from the start of the file only (EXIF sits near the beginning of a
+    /// JPEG), for sorting a folder without reading every photo whole. `None` for files without
+    /// one, and for cloud files that are not on this PC (reading would download them).
+    pub fn date_taken_of(&self, path: &Path) -> Option<String> {
+        use std::io::Read;
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN, _RECALL_ON_DATA_ACCESS.
+        const NOT_LOCAL: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+        if std::fs::metadata(path).ok()?.file_attributes() & NOT_LOCAL != 0 {
+            return None;
+        }
+        let mut head = Vec::with_capacity(128 * 1024);
+        std::fs::File::open(path)
+            .ok()?
+            .take(128 * 1024)
+            .read_to_end(&mut head)
+            .ok()?;
+        unsafe {
+            let stream = self.f.CreateStream().ok()?;
+            stream.InitializeFromMemory(&head).ok()?;
+            let dec = self
+                .f
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            let frame = dec.GetFrame(0).ok()?;
+            read_date_taken(&frame)
         }
     }
 

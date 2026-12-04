@@ -12,7 +12,7 @@ use lumita_render::display;
 use lumita_render::filmstrip::{self, Budget};
 use lumita_render::gfx::{self, Gfx, GpuPhoto, Layer, Parts, color, rect};
 use lumita_render::sizing::{Display, Rules, Size, Sizing};
-use lumita_render::toolbar::{self, Action};
+use lumita_render::toolbar::{self, Action, Nav};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -28,6 +28,8 @@ use crate::{instance, timing};
 
 /// Posted by the decode worker when results are waiting.
 const WM_APP_DECODED: u32 = WM_APP + 1;
+/// Clear backdrop: how much of the window is tinted (the user asked for about 10–20 %).
+const CLEAR_TINT: f32 = 0.15;
 /// Posted when the folder has been sorted by date taken.
 const WM_APP_SORTED: u32 = WM_APP + 2;
 /// Filmstrip thumbnails: size requested and memory kept.
@@ -49,6 +51,8 @@ struct Current {
     sharp: Option<GpuPhoto>,
     /// The cross-fade has finished: the preview is no longer drawn under the sharp photo.
     settled: bool,
+    /// The full-resolution decode was asked for (on the first zoom in) or has arrived.
+    full_requested: bool,
 }
 
 pub struct App {
@@ -271,6 +275,7 @@ impl App {
                     preview,
                     sharp: None,
                     settled: false,
+                    full_requested: false,
                 });
             }
 
@@ -353,6 +358,7 @@ impl App {
             timing::log(&format!("settings not saved: {e}"));
         }
         self.apply_backdrop();
+        self.render_scene()?;
         self.render_overlay()?;
         self.gfx()?.commit()
     }
@@ -395,10 +401,31 @@ impl App {
     }
 
     fn render_all(&mut self) -> Result<()> {
-        self.gfx()?.clear(Layer::Scene)?;
+        self.render_scene()?;
         self.render_photo()?;
         self.render_overlay()?;
         self.gfx()?.commit()
+    }
+
+    /// The window's own surface. Frost: nothing (DWM draws the backdrop). Clear: a faint tint
+    /// and hairline, so the window's extent stays visible over any background.
+    fn render_scene(&mut self) -> Result<()> {
+        let clear = self.settings.backdrop == Backdrop::Clear;
+        let g = self.gfx()?;
+        if !clear {
+            return g.clear(Layer::Scene);
+        }
+        let (w, h) = g.size_dip();
+        g.begin(Layer::Scene)?;
+        let r = rect(0.0, 0.0, w, h);
+        g.fill_round(r, layout::RADIUS, color(0x202020, CLEAR_TINT))?;
+        g.stroke_round(
+            rect(0.5, 0.5, w - 0.5, h - 0.5),
+            layout::RADIUS,
+            color(0xffffff, 0.14),
+            1.0,
+        )?;
+        g.end(Layer::Scene)
     }
 
     fn render_photo(&mut self) -> Result<()> {
@@ -523,37 +550,18 @@ impl App {
             g.fill_round(toolbar::bar(ww, wh), toolbar::BUTTON / 2.0, patch)?;
             let fg = color(0xffffff, 0.9);
             for (a, r) in toolbar::buttons(ww, wh) {
-                let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
-                match a {
-                    Action::RotateLeft | Action::RotateRight => {
-                        // A page outline with a turn arrow on the side it turns to.
-                        let d = if a == Action::RotateRight { 1.0 } else { -1.0 };
-                        g.line((cx - 5.0, cy - 2.0), (cx + 5.0, cy - 2.0), fg, 1.2)?;
-                        g.line((cx + 5.0, cy - 2.0), (cx + 5.0, cy + 7.0), fg, 1.2)?;
-                        g.line((cx + 5.0, cy + 7.0), (cx - 5.0, cy + 7.0), fg, 1.2)?;
-                        g.line((cx - 5.0, cy + 7.0), (cx - 5.0, cy - 2.0), fg, 1.2)?;
-                        g.line((cx - 4.0 * d, cy - 7.0), (cx + 4.0 * d, cy - 7.0), fg, 1.2)?;
-                        g.line((cx + 4.0 * d, cy - 7.0), (cx + 1.5 * d, cy - 9.5), fg, 1.2)?;
-                        g.line((cx + 4.0 * d, cy - 7.0), (cx + 1.5 * d, cy - 4.5), fg, 1.2)?;
-                    }
-                    Action::Delete => {
-                        g.line((cx - 6.0, cy - 5.0), (cx + 6.0, cy - 5.0), fg, 1.2)?;
-                        g.line((cx - 2.0, cy - 7.0), (cx + 2.0, cy - 7.0), fg, 1.2)?;
-                        g.line((cx - 4.5, cy - 5.0), (cx - 3.5, cy + 7.0), fg, 1.2)?;
-                        g.line((cx + 4.5, cy - 5.0), (cx + 3.5, cy + 7.0), fg, 1.2)?;
-                        g.line((cx - 3.5, cy + 7.0), (cx + 3.5, cy + 7.0), fg, 1.2)?;
-                    }
-                    Action::Info => {
-                        g.fill_round(gfx::rect(cx - 1.2, cy - 7.0, cx + 1.2, cy - 4.6), 1.2, fg)?;
-                        g.line((cx, cy - 2.0), (cx, cy + 7.0), fg, 1.6)?;
-                    }
-                    Action::Immersive => {
-                        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                            let (x, y) = (cx + 6.0 * sx, cy + 6.0 * sy);
-                            g.line((x, y), (x - 4.0 * sx, y), fg, 1.2)?;
-                            g.line((x, y), (x, y - 4.0 * sy), fg, 1.2)?;
-                        }
-                    }
+                let (glyph, mirror) = toolbar::glyph(a);
+                g.icon(glyph, r, 16.0, fg, mirror)?;
+            }
+            // Previous and next at the sides (none at the ends of the folder).
+            for (nav, r) in toolbar::nav_buttons(ww, wh) {
+                let (show, glyph) = match nav {
+                    Nav::Previous => (index > 0, toolbar::CHEVRON_LEFT),
+                    Nav::Next => (index + 1 < n, toolbar::CHEVRON_RIGHT),
+                };
+                if show {
+                    g.fill_round(r, toolbar::BUTTON / 2.0, patch)?;
+                    g.icon(glyph, r, 14.0, fg, false)?;
                 }
             }
         }
@@ -628,6 +636,7 @@ impl App {
             preview,
             sharp: cached,
             settled: instant,
+            full_requested: false,
         });
         self.zoom = None;
         self.pan = (0.0, 0.0);
@@ -714,6 +723,16 @@ impl App {
                         && c.sharp.is_none()
                     {
                         c.preview = Some(gpu);
+                        photo_changed = true;
+                    }
+                }
+                // Full resolution for zooming: replaces the screen-size photo of the current
+                // photo only (too large for the prefetch cache).
+                Kind::Full => {
+                    if is_current && let Some(c) = &mut self.current {
+                        // Arriving before the screen-size photo: fade in like it would have.
+                        fade_in |= c.sharp.is_none();
+                        c.sharp = Some(gpu);
                         photo_changed = true;
                     }
                 }
@@ -919,9 +938,7 @@ impl App {
             let Ok(codec) = lumita_media::Codec::new() else {
                 return;
             };
-            lumita_core::folder::sort_by_date(&mut files, 0, |p| {
-                codec.open(p).ok().and_then(|ph| ph.date_taken())
-            });
+            lumita_core::folder::sort_by_date(&mut files, 0, |p| codec.date_taken_of(p));
             if let Ok(mut s) = slot.lock() {
                 *s = Some(files);
             }
@@ -1067,9 +1084,28 @@ impl App {
             self.pan.0 += (at.0 - cx) * (1.0 - k);
             self.pan.1 += (at.1 - cy) * (1.0 - k);
             self.zoom = Some(z);
+            self.request_full();
         }
         self.render_photo()?;
         self.gfx()?.commit()
+    }
+
+    /// Zooming in: decode the photo at full resolution once, if the screen-size decode is smaller.
+    fn request_full(&mut self) {
+        let (bw, bh) = self.screen_box();
+        let Some(c) = &mut self.current else { return };
+        let (w, h) = c.photo.display_size();
+        if c.full_requested || (w <= bw && h <= bh) {
+            return;
+        }
+        c.full_requested = true;
+        if let Some(wk) = &self.worker {
+            wk.request(Request {
+                generation: wk.generation(),
+                path: c.path.clone(),
+                kind: Kind::Full,
+            });
+        }
     }
 
     fn filmstrip_band(&self) -> Option<gfx::Rect> {
@@ -1085,6 +1121,7 @@ impl App {
         if let Some(g) = &self.gfx {
             let (ww, wh) = g.size_dip();
             out.push(toolbar::bar(ww, wh));
+            out.extend(toolbar::nav_buttons(ww, wh).map(|(_, r)| r));
             if self.undo.is_some() {
                 out.push(toast_rect(ww));
             }
@@ -1095,6 +1132,18 @@ impl App {
         out
     }
 
+    /// Whether `(x, y)` is on a button, the filmstrip or the toast (clicks, not photo drags).
+    fn over_control(&self, x: f32, y: f32) -> bool {
+        let Some((ww, wh)) = self.gfx.as_ref().map(|g| g.size_dip()) else {
+            return false;
+        };
+        let inside = |r: gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        toolbar::hit(ww, wh, x, y).is_some()
+            || toolbar::nav_hit(ww, wh, x, y).is_some()
+            || self.filmstrip_band().is_some_and(inside)
+            || (self.undo.is_some() && inside(toast_rect(ww)))
+    }
+
     fn click(&mut self, x: f32, y: f32) -> Result<()> {
         let (ww, wh) = self
             .gfx
@@ -1103,6 +1152,9 @@ impl App {
             .unwrap_or((0.0, 0.0));
         if let Some(a) = toolbar::hit(ww, wh, x, y) {
             return self.act(a);
+        }
+        if let Some(nav) = toolbar::nav_hit(ww, wh, x, y) {
+            return self.step(if nav == Nav::Next { 1 } else { -1 });
         }
         let t = toast_rect(ww);
         if self.undo.is_some() && x >= t.left && x < t.right && y >= t.top && y < t.bottom {
@@ -1298,7 +1350,8 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             done
         }
         WM_LBUTTONDOWN => {
-            if app.zoom.is_some() {
+            let (x, y) = dip_from_lparam(hwnd, lp, false);
+            if app.zoom.is_some() && !app.over_control(x, y) {
                 app.drag = Some((dip_from_lparam(hwnd, lp, false), app.pan));
                 unsafe { SetCapture(hwnd) };
             }
