@@ -86,6 +86,13 @@ impl Photo {
         self.orientation.display_size(self.width, self.height)
     }
 
+    /// Camera, lens, exposure and place for the info panel.
+    pub fn info(&self) -> crate::metadata::Info {
+        unsafe { self.frame.GetMetadataQueryReader() }
+            .map(|q| crate::metadata::read_info(&q))
+            .unwrap_or_default()
+    }
+
     /// EXIF date taken, `"YYYY:MM:DD HH:MM:SS"` (sorts as text), if the file has one.
     pub fn date_taken(&self) -> Option<String> {
         read_date_taken(&self.frame)
@@ -702,6 +709,90 @@ pub(crate) mod tests {
             "12 MP JPEG, ms: open {open:.1}, preview {preview:.1}, 1/8 {eighth:.1}, screen (1/2 + Fant) {screen:.1}, full {full:.1}, tile {tile:.1}"
         );
         assert!(eighth < full / 3.0);
+    }
+
+    #[test]
+    fn info_from_exif() {
+        use windows::Win32::System::Com::CoTaskMemAlloc;
+        use windows::Win32::System::Variant::{VARENUM, VT_LPSTR, VT_UI8, VT_VECTOR};
+        unsafe fn text(s: &str) -> PROPVARIANT {
+            let bytes: Vec<u8> = s.bytes().chain(std::iter::once(0)).collect();
+            let mem = unsafe { CoTaskMemAlloc(bytes.len()) } as *mut u8;
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len()) };
+            let mut v = PROPVARIANT::default();
+            unsafe {
+                (*v.Anonymous.Anonymous).vt = VT_LPSTR;
+                (*v.Anonymous.Anonymous).Anonymous.pszVal = windows::core::PSTR(mem);
+            }
+            v
+        }
+        fn rat(n: u32, d: u32) -> u64 {
+            (u64::from(d) << 32) | u64::from(n)
+        }
+        unsafe fn one(r: u64) -> PROPVARIANT {
+            let mut v = PROPVARIANT::default();
+            unsafe {
+                (*v.Anonymous.Anonymous).vt = VT_UI8;
+                (*v.Anonymous.Anonymous).Anonymous.uhVal = r;
+            }
+            v
+        }
+        unsafe fn many(rs: &[u64]) -> PROPVARIANT {
+            let mem = unsafe { CoTaskMemAlloc(rs.len() * 8) } as *mut u64;
+            unsafe { std::ptr::copy_nonoverlapping(rs.as_ptr(), mem, rs.len()) };
+            let mut v = PROPVARIANT::default();
+            unsafe {
+                (*v.Anonymous.Anonymous).vt = VARENUM(VT_VECTOR.0 | VT_UI8.0);
+                (*v.Anonymous.Anonymous).Anonymous.cauh.cElems = rs.len() as u32;
+                (*v.Anonymous.Anonymous).Anonymous.cauh.pElems = mem;
+            }
+            v
+        }
+        let d = TempDir::new("info");
+        let path = d.0.join("cam.jpg");
+        let codec = Codec::new().unwrap();
+        unsafe {
+            let f = &codec.f;
+            let stream = f.CreateStream().unwrap();
+            stream
+                .InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)
+                .unwrap();
+            let enc = f
+                .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+                .unwrap();
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+            let mut frame = None;
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())
+                .unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.SetSize(16, 16).unwrap();
+            let mut pf = GUID_WICPixelFormat24bppBGR;
+            frame.SetPixelFormat(&mut pf).unwrap();
+            let q = frame.GetMetadataQueryWriter().unwrap();
+            let set = |name: &str, v: PROPVARIANT| {
+                q.SetMetadataByName(&HSTRING::from(name), &v).unwrap();
+            };
+            set("/app1/ifd/{ushort=271}", text("Canon"));
+            set("/app1/ifd/{ushort=272}", text("Canon EOS R6"));
+            set("/app1/ifd/exif/{ushort=33437}", one(rat(28, 10)));
+            set("/app1/ifd/exif/{ushort=33434}", one(rat(1, 250)));
+            set("/app1/ifd/gps/{ushort=1}", text("S"));
+            set(
+                "/app1/ifd/gps/{ushort=2}",
+                many(&[rat(33, 1), rat(51, 1), rat(36, 1)]),
+            );
+            let (buf, stride) = bgr_buffer(16, 16);
+            frame.WritePixels(16, stride, &buf).unwrap();
+            frame.Commit().unwrap();
+            enc.Commit().unwrap();
+        }
+        let info = codec.open(&path).unwrap().info();
+        assert_eq!(info.camera().as_deref(), Some("Canon EOS R6"));
+        assert_eq!(info.exposure().as_deref(), Some("ƒ/2.8 · 1/250 s"));
+        let lat = info.latitude.unwrap();
+        assert!((lat + 33.86).abs() < 1e-9, "{lat}");
+        assert_eq!(info.longitude, None);
     }
 
     #[test]
