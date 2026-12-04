@@ -79,6 +79,8 @@ struct Current {
     full_requested: bool,
     /// When the photo was taken (else last modified), as Windows formats dates for the user.
     when: Option<String>,
+    /// What the info panel shows, gathered the first time it is shown for this photo.
+    details: Option<crate::info::Details>,
 }
 
 /// A display size with the thumbnail's shape, large enough to open at the usual size (the real
@@ -214,6 +216,8 @@ pub struct App {
     strip_frames: Vec<Option<GpuPhoto>>,
     /// Dragging the frame strip (scrubbing), if under way.
     scrub: Option<Scrubbing>,
+    /// The info panel is open (design §5.5); it stays open from photo to photo.
+    info_open: bool,
     originals: Option<lumita_core::originals::Originals>,
 }
 
@@ -350,6 +354,7 @@ impl App {
                 autoplay: true,
                 strip_frames: Vec::new(),
                 scrub: None,
+                info_open: false,
                 notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
@@ -433,6 +438,7 @@ impl App {
                     settled: false,
                     full_requested: false,
                     when: None,
+                    details: None,
                 });
             }
 
@@ -672,6 +678,15 @@ impl App {
         let toast = toast_text.is_some();
         let self_has_photo = self.current.is_some();
         let video = self.showing_video();
+        // The info panel's contents (gathered once per photo), taken out while drawing.
+        if self.info_open {
+            self.ensure_details();
+        }
+        let details = if self.info_open {
+            self.current.as_mut().and_then(|c| c.details.take())
+        } else {
+            None
+        };
         let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
         let muted = self.player.as_ref().is_some_and(|p| p.muted());
         let when = self.current.as_ref().and_then(|c| c.when.clone());
@@ -848,7 +863,51 @@ impl App {
             g.fill_round(t, 18.0, color(0x202020, 0.88))?;
             g.text(text, t, 14.0, color(0xffffff, 0.95))?;
         }
-        g.end(Layer::Overlay)
+        if let Some(d) = &details {
+            let l = crate::info::layout(d, ww);
+            crate::info::draw(g, d, &l, false)?;
+        }
+        let ended = g.end(Layer::Overlay);
+        if let (Some(d), Some(c)) = (details, &mut self.current) {
+            c.details = Some(d);
+        }
+        ended
+    }
+
+    /// Gather what the info panel shows for the photo on screen, once.
+    fn ensure_details(&mut self) {
+        let video = self
+            .player
+            .as_ref()
+            .map(|p| (p.info().clone(), p.has_sound()));
+        if let Some(c) = &mut self.current
+            && c.details.is_none()
+        {
+            c.details = Some(crate::info::gather(
+                &c.path,
+                c.photo.as_ref(),
+                c.size,
+                c.when.as_deref(),
+                video.as_ref().map(|(v, s)| (v, *s)),
+            ));
+        }
+    }
+
+    /// The info panel's parts on screen, while it is open.
+    fn panel_layout(&self) -> Option<crate::info::Layout> {
+        if !self.info_open {
+            return None;
+        }
+        let (ww, _) = self.gfx.as_ref()?.size_dip();
+        let d = self.current.as_ref()?.details.as_ref()?;
+        Some(crate::info::layout(d, ww))
+    }
+
+    fn toggle_info(&mut self) -> Result<()> {
+        self.info_open = !self.info_open;
+        self.render_overlay()?;
+        self.gfx()?.commit()?;
+        self.update_controls()
     }
 
     /// Decode the sharp screen-size photo and cross-fade it in.
@@ -938,6 +997,7 @@ impl App {
             settled: instant,
             full_requested: false,
             when,
+            details: None,
         });
         self.zoom = None;
         self.pan = (0.0, 0.0);
@@ -1297,8 +1357,7 @@ impl App {
             Action::RotateLeft => self.rotate(-1),
             Action::RotateRight => self.rotate(1),
             Action::Delete => self.delete_current(),
-            // The info panel arrives with #24.
-            Action::Info => Ok(()),
+            Action::Info => self.toggle_info(),
             Action::Immersive => {
                 self.immersive = !self.immersive;
                 self.update_controls()
@@ -1535,7 +1594,9 @@ impl App {
                 || self.interactive_areas().into_iter().any(inside)
         };
         let idle = self.last_move.elapsed().as_secs_f32();
-        let show = toolbar::controls_visible(idle, over, self.immersive) || self.undo.is_some();
+        let show = toolbar::controls_visible(idle, over, self.immersive)
+            || self.undo.is_some()
+            || self.info_open;
         if show != self.controls_shown {
             self.controls_shown = show;
             let (a, b) = if show { (0.0, 1.0) } else { (1.0, 0.0) };
@@ -1792,6 +1853,9 @@ impl App {
                 out.push(toast_rect(ww));
             }
         }
+        if let Some(l) = self.panel_layout() {
+            out.push(l.panel);
+        }
         // A zoomed photo is dragged to pan; a video is clicked to play or pause.
         if (self.zoom.is_some() || self.player.is_some())
             && let Some(r) = self.photo_rect()
@@ -1807,7 +1871,9 @@ impl App {
             return false;
         };
         let inside = |r: gfx::Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        toolbar::hit(ww, wh, self.showing_video(), x, y).is_some()
+        self.panel_layout()
+            .is_some_and(|l| crate::info::inside(&l.panel, x, y))
+            || toolbar::hit(ww, wh, self.showing_video(), x, y).is_some()
             || toolbar::nav_hit(ww, wh, x, y).is_some()
             || self.filmstrip_band().is_some_and(inside)
             || (self.undo.is_some() && inside(toast_rect(ww)))
@@ -1819,6 +1885,20 @@ impl App {
             .as_ref()
             .map(|g| g.size_dip())
             .unwrap_or((0.0, 0.0));
+        if let Some(l) = self.panel_layout() {
+            if crate::info::inside(&l.close, x, y) {
+                return self.toggle_info();
+            }
+            if crate::info::inside(&l.show_in_folder, x, y)
+                && let Some(c) = &self.current
+            {
+                crate::info::show_in_folder(&c.path);
+                return Ok(());
+            }
+            if crate::info::inside(&l.panel, x, y) {
+                return Ok(());
+            }
+        }
         if let Some(a) = toolbar::hit(ww, wh, self.showing_video(), x, y) {
             return self.act(a);
         }
@@ -2111,8 +2191,14 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             }
             done
         }
+        // Alt+Enter: the info panel (Properties, as in Explorer).
+        WM_SYSKEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_RETURN => {
+            app.toggle_info()?;
+            done
+        }
         WM_KEYDOWN => {
             match VIRTUAL_KEY(wp.0 as u16) {
+                VK_ESCAPE if app.info_open => app.toggle_info()?,
                 VK_ESCAPE => unsafe { DestroyWindow(hwnd)? },
                 VK_RIGHT => app.step(1)?,
                 VK_LEFT => app.step(-1)?,

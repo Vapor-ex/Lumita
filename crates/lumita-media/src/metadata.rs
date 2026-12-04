@@ -143,6 +143,18 @@ impl Info {
         }
     }
 
+    /// "37.7749° N, 122.4194° W" (place names come with the library, 0.3).
+    pub fn location(&self) -> Option<String> {
+        let (lat, lon) = (self.latitude?, self.longitude?);
+        Some(format!(
+            "{:.4}° {}, {:.4}° {}",
+            lat.abs(),
+            if lat < 0.0 { 'S' } else { 'N' },
+            lon.abs(),
+            if lon < 0.0 { 'W' } else { 'E' }
+        ))
+    }
+
     /// "ƒ/1.8 · 1/120 s · ISO 50 · 6.9 mm", from what is known.
     pub fn exposure(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -225,49 +237,151 @@ mod tests {
 /// The date taken (`"YYYY:MM:DD HH:MM:SS"`) from a raw EXIF TIFF block, such as HEIC's: Exif
 /// DateTimeOriginal, else the IFD0 DateTime.
 pub(crate) fn tiff_date_taken(tiff: &[u8]) -> Option<String> {
-    let be = match tiff.get(0..2)? {
-        b"MM" => true,
-        b"II" => false,
-        _ => return None,
+    let t = Tiff::new(tiff)?;
+    let date = |e: usize| {
+        let s = t.text(e)?;
+        (s.len() >= 19 && !s.starts_with("0000") && !s.starts_with(' '))
+            .then(|| s[..19].to_string())
     };
-    let u16_at = |o: usize| -> Option<u16> {
-        let b: [u8; 2] = tiff.get(o..o + 2)?.try_into().ok()?;
-        Some(if be {
+    let original = t
+        .sub_ifd(t.ifd0, 0x8769)
+        .and_then(|exif| t.entry(exif, 0x9003))
+        .and_then(date);
+    original.or_else(|| t.entry(t.ifd0, 0x0132).and_then(date))
+}
+
+/// The details for the info panel from a raw EXIF TIFF block (HEIC, whose metadata WIC cannot
+/// read): the same tags [`read_info`] reads through WIC.
+pub(crate) fn tiff_info(tiff: &[u8]) -> Info {
+    let Some(t) = Tiff::new(tiff) else {
+        return Info::default();
+    };
+    let ifd0 = t.ifd0;
+    let exif = t.sub_ifd(ifd0, 0x8769);
+    let gps = t.sub_ifd(ifd0, 0x8825);
+    let at = |ifd: Option<usize>, tag: u16| ifd.and_then(|i| t.entry(i, tag));
+    let gps_degrees = |value: u16, reference: u16, negative: &str| {
+        let dms = t.rationals(at(gps, value)?)?;
+        let r = at(gps, reference).and_then(|e| t.text(e));
+        coordinate(&dms, r.as_deref(), negative)
+    };
+    Info {
+        camera_make: at(Some(ifd0), 0x010F).and_then(|e| t.text(e)),
+        camera_model: at(Some(ifd0), 0x0110).and_then(|e| t.text(e)),
+        lens: at(exif, 0xA434).and_then(|e| t.text(e)),
+        exposure_time: at(exif, 0x829A).and_then(|e| t.number(e)),
+        f_number: at(exif, 0x829D).and_then(|e| t.number(e)),
+        iso: at(exif, 0x8827).and_then(|e| t.number(e)).map(|x| x as u32),
+        focal_length: at(exif, 0x920A).and_then(|e| t.number(e)),
+        latitude: gps_degrees(2, 1, "S"),
+        longitude: gps_degrees(4, 3, "W"),
+    }
+}
+
+/// A TIFF structure (EXIF) read directly: entries, text, numbers.
+struct Tiff<'a> {
+    b: &'a [u8],
+    be: bool,
+    ifd0: usize,
+}
+
+impl<'a> Tiff<'a> {
+    fn new(b: &'a [u8]) -> Option<Self> {
+        let be = match b.get(0..2)? {
+            b"MM" => true,
+            b"II" => false,
+            _ => return None,
+        };
+        let mut t = Self { b, be, ifd0: 0 };
+        t.ifd0 = t.u32(4)? as usize;
+        Some(t)
+    }
+
+    fn u16(&self, o: usize) -> Option<u16> {
+        let b: [u8; 2] = self.b.get(o..o + 2)?.try_into().ok()?;
+        Some(if self.be {
             u16::from_be_bytes(b)
         } else {
             u16::from_le_bytes(b)
         })
-    };
-    let u32_at = |o: usize| -> Option<u32> {
-        let b: [u8; 4] = tiff.get(o..o + 4)?.try_into().ok()?;
-        Some(if be {
+    }
+
+    fn u32(&self, o: usize) -> Option<u32> {
+        let b: [u8; 4] = self.b.get(o..o + 4)?.try_into().ok()?;
+        Some(if self.be {
             u32::from_be_bytes(b)
         } else {
             u32::from_le_bytes(b)
         })
-    };
-    // (tag → entry offset) in the IFD at `ifd`.
-    let entry = |ifd: usize, tag: u16| -> Option<usize> {
-        let n = usize::from(u16_at(ifd)?);
+    }
+
+    /// The entry (its offset) for `tag` in the IFD at `ifd`.
+    fn entry(&self, ifd: usize, tag: u16) -> Option<usize> {
+        let n = usize::from(self.u16(ifd)?);
         (0..n)
             .map(|k| ifd + 2 + k * 12)
-            .find(|&e| u16_at(e) == Some(tag))
-    };
-    let ascii = |e: usize| -> Option<String> {
-        let count = u32_at(e + 4)? as usize;
-        if u16_at(e + 2)? != 2 || count < 19 {
+            .find(|&e| self.u16(e) == Some(tag))
+    }
+
+    /// The IFD an entry points to (Exif, GPS).
+    fn sub_ifd(&self, ifd: usize, tag: u16) -> Option<usize> {
+        self.entry(ifd, tag)
+            .and_then(|e| self.u32(e + 8))
+            .map(|o| o as usize)
+    }
+
+    /// Where an entry's values are: inline when they fit in 4 bytes.
+    fn data(&self, e: usize, size: usize) -> Option<usize> {
+        if size <= 4 {
+            Some(e + 8)
+        } else {
+            self.u32(e + 8).map(|o| o as usize)
+        }
+    }
+
+    /// ASCII (type 2), without the trailing NULs and spaces.
+    fn text(&self, e: usize) -> Option<String> {
+        let count = self.u32(e + 4)? as usize;
+        if self.u16(e + 2)? != 2 || count == 0 {
             return None;
         }
-        let at = u32_at(e + 8)? as usize;
-        let s = std::str::from_utf8(tiff.get(at..at + 19)?).ok()?;
-        (!s.starts_with("0000") && !s.starts_with(' ')).then(|| s.to_string())
-    };
-    let ifd0 = u32_at(4)? as usize;
-    let original = entry(ifd0, 0x8769)
-        .and_then(|e| u32_at(e + 8))
-        .and_then(|exif| entry(exif as usize, 0x9003))
-        .and_then(ascii);
-    original.or_else(|| entry(ifd0, 0x0132).and_then(ascii))
+        let at = self.data(e, count)?;
+        let raw = self.b.get(at..at + count)?;
+        let s = String::from_utf8_lossy(raw);
+        let s = s.trim_end_matches(['\0', ' ']).trim();
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
+    /// The first value of a SHORT, LONG, RATIONAL or SRATIONAL entry.
+    fn number(&self, e: usize) -> Option<f64> {
+        match self.u16(e + 2)? {
+            3 => self.u16(e + 8).map(f64::from),
+            4 => self.u32(e + 8).map(f64::from),
+            5 | 10 => self.rationals(e)?.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// All values of a RATIONAL entry (GPS degrees, minutes, seconds).
+    fn rationals(&self, e: usize) -> Option<Vec<f64>> {
+        let kind = self.u16(e + 2)?;
+        if kind != 5 && kind != 10 {
+            return None;
+        }
+        let count = self.u32(e + 4)? as usize;
+        let at = self.data(e, count * 8)?;
+        (0..count)
+            .map(|k| {
+                let (n, d) = (self.u32(at + k * 8)?, self.u32(at + k * 8 + 4)?);
+                let (n, d) = if kind == 10 {
+                    (f64::from(n as i32), f64::from(d as i32))
+                } else {
+                    (f64::from(n), f64::from(d))
+                };
+                (d != 0.0).then_some(n / d)
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +399,56 @@ mod tiff_date_tests {
             Some("2024:08:03 14:32:05")
         );
         assert_eq!(super::tiff_date_taken(b"junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod tiff_info_tests {
+    #[test]
+    fn camera_exposure_and_place_from_tiff() {
+        // Little-endian: IFD0 (Make, Model, ExifIFD, GPSIFD), Exif IFD (FNumber, ISO), GPS IFD
+        // (lat ref/lat, lon ref/lon). Offsets are laid out by hand below.
+        let mut t = vec![0u8; 400];
+        t[..8].copy_from_slice(b"II\x2a\0\x08\0\0\0");
+        let put16 =
+            |t: &mut Vec<u8>, o: usize, v: u16| t[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 =
+            |t: &mut Vec<u8>, o: usize, v: u32| t[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let entry = |t: &mut Vec<u8>, at: usize, tag: u16, kind: u16, count: u32, value: u32| {
+            put16(t, at, tag);
+            put16(t, at + 2, kind);
+            put32(t, at + 4, count);
+            put32(t, at + 8, value);
+        };
+        // IFD0 at 8: 4 entries.
+        put16(&mut t, 8, 4);
+        entry(&mut t, 10, 0x010F, 2, 6, 200); // "Apple"
+        entry(&mut t, 22, 0x0110, 2, 14, 210); // "iPhone 15 Pro"
+        entry(&mut t, 34, 0x8769, 4, 1, 100);
+        entry(&mut t, 46, 0x8825, 4, 1, 140);
+        t[200..206].copy_from_slice(b"Apple\0");
+        t[210..224].copy_from_slice(b"iPhone 15 Pro\0");
+        // Exif IFD at 100: FNumber 178/100 (rational at 240), ISO 80 (short inline).
+        put16(&mut t, 100, 2);
+        entry(&mut t, 102, 0x829D, 5, 1, 240);
+        entry(&mut t, 114, 0x8827, 3, 1, 80);
+        put32(&mut t, 240, 178);
+        put32(&mut t, 244, 100);
+        // GPS IFD at 140: N 37° 46' 30", W 122° 25' 9".
+        put16(&mut t, 140, 4);
+        entry(&mut t, 142, 1, 2, 2, u32::from_le_bytes(*b"N\0\0\0"));
+        entry(&mut t, 154, 2, 5, 3, 260);
+        entry(&mut t, 166, 3, 2, 2, u32::from_le_bytes(*b"W\0\0\0"));
+        entry(&mut t, 178, 4, 5, 3, 290);
+        for (o, v) in [(260, [37, 1, 46, 1, 30, 1]), (290, [122, 1, 25, 1, 9, 1])] {
+            for (k, x) in v.iter().enumerate() {
+                put32(&mut t, o + k * 4, *x);
+            }
+        }
+        let i = super::tiff_info(&t);
+        assert_eq!(i.camera().as_deref(), Some("Apple iPhone 15 Pro"));
+        assert_eq!(i.exposure().as_deref(), Some("ƒ/1.8 · ISO 80"));
+        assert_eq!(i.location().as_deref(), Some("37.7750° N, 122.4192° W"));
+        assert_eq!(super::tiff_info(b"junk"), super::Info::default());
     }
 }

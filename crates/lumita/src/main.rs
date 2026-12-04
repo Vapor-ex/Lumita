@@ -8,6 +8,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod info;
 mod instance;
 mod timing;
 mod worker;

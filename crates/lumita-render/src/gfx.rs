@@ -584,7 +584,7 @@ impl Gfx {
 
     /// Draw one line of text centered in `r` (Segoe UI Variable, `size` DIP).
     pub fn text(&mut self, s: &str, r: Rect, size: f32, c: Color) -> Result<()> {
-        self.draw_text(s, r, size, c, false)
+        self.draw_text(s, r, size, c, Style::Center)
     }
 
     /// Draw a Windows system icon (Segoe Fluent Icons, with Segoe MDL2 Assets as the fallback
@@ -603,7 +603,7 @@ impl Gfx {
                 });
             }
         }
-        let drawn = self.draw_text(glyph.encode_utf8(&mut [0; 4]), r, size, c, true);
+        let drawn = self.draw_text(glyph.encode_utf8(&mut [0; 4]), r, size, c, Style::Icon);
         if mirror {
             unsafe { self.dc.SetTransform(&Matrix3x2::identity()) };
         }
@@ -612,7 +612,7 @@ impl Gfx {
 
     /// The width (DIP) of one line of text at `size`.
     pub fn text_width(&mut self, s: &str, size: f32) -> Result<f32> {
-        let format = self.text_format(size, false)?;
+        let format = self.text_format(size, Style::Center)?;
         let wide: Vec<u16> = s.encode_utf16().collect();
         let f = self
             .dwrite
@@ -626,8 +626,15 @@ impl Gfx {
         }
     }
 
-    fn draw_text(&mut self, s: &str, r: Rect, size: f32, c: Color, icons: bool) -> Result<()> {
-        let format = self.text_format(size, icons)?;
+    /// One line of text, left-aligned and vertically centered in `r`, cut with "…" when it
+    /// does not fit (`bold`: semibold, for headings).
+    pub fn text_left(&mut self, s: &str, r: Rect, size: f32, c: Color, bold: bool) -> Result<()> {
+        let style = if bold { Style::LeftBold } else { Style::Left };
+        self.draw_text(s, r, size, c, style)
+    }
+
+    fn draw_text(&mut self, s: &str, r: Rect, size: f32, c: Color, style: Style) -> Result<()> {
+        let format = self.text_format(size, style)?;
         let brush = self.brush(c)?;
         let wide: Vec<u16> = s.encode_utf16().collect();
         unsafe {
@@ -643,8 +650,9 @@ impl Gfx {
         Ok(())
     }
 
-    fn text_format(&mut self, size: f32, icons: bool) -> Result<IDWriteTextFormat> {
-        let key = (size * 10.0) as u32 | if icons { 1 << 31 } else { 0 };
+    fn text_format(&mut self, size: f32, style: Style) -> Result<IDWriteTextFormat> {
+        let key = (size * 10.0) as u32 | (style as u32) << 28;
+        let icons = style == Style::Icon;
         if !self.text_formats.iter().any(|(k, _)| *k == key) {
             if self.dwrite.is_none() {
                 self.dwrite = Some(unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? });
@@ -661,17 +669,40 @@ impl Gfx {
                 windows::core::w!("Segoe MDL2 Assets")
             };
             let format = unsafe {
+                let weight = if style == Style::LeftBold {
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD
+                } else {
+                    DWRITE_FONT_WEIGHT_NORMAL
+                };
                 let format = f.CreateTextFormat(
                     family,
                     None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
+                    weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     windows::core::w!(""),
                 )?;
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                let left = matches!(style, Style::Left | Style::LeftBold);
+                format.SetTextAlignment(if left {
+                    DWRITE_TEXT_ALIGNMENT_LEADING
+                } else {
+                    DWRITE_TEXT_ALIGNMENT_CENTER
+                })?;
                 format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                if left {
+                    // One line, cut with an ellipsis.
+                    format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    let sign = f.CreateEllipsisTrimmingSign(&format)?;
+                    format.SetTrimming(
+                        &DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            delimiter: 0,
+                            delimiterCount: 0,
+                        },
+                        &sign,
+                    )?;
+                }
                 format
             };
             self.text_formats.push((key, format));
@@ -731,4 +762,13 @@ fn has_font(f: &IDWriteFactory, family: windows::core::PCWSTR) -> bool {
             c.FindFamilyName(family, &mut index, &mut exists).is_ok() && exists.as_bool()
         })
     }
+}
+
+/// How a line of text is set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Center = 0,
+    Icon = 1,
+    Left = 2,
+    LeftBold = 3,
 }

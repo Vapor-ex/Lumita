@@ -98,11 +98,19 @@ impl Photo {
 
     /// Camera, lens, exposure and place for the info panel.
     pub fn info(&self) -> crate::metadata::Info {
-        self.frame
-            .as_ref()
-            .and_then(|f| unsafe { f.GetMetadataQueryReader() }.ok())
-            .map(|q| crate::metadata::read_info(&q))
-            .unwrap_or_default()
+        match (&self.frame, &self.heif) {
+            (Some(f), _) => unsafe { f.GetMetadataQueryReader() }
+                .ok()
+                .map(|q| crate::metadata::read_info(&q))
+                .unwrap_or_default(),
+            // HEIC: libheif hands over the EXIF block; WIC cannot read HEIC metadata.
+            (None, Some(h)) => h
+                .file
+                .exif()
+                .map(|t| crate::metadata::tiff_info(&t))
+                .unwrap_or_default(),
+            _ => Default::default(),
+        }
     }
 
     /// EXIF date taken, `"YYYY:MM:DD HH:MM:SS"` (sorts as text), if the file has one.
