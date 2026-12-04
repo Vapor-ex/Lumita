@@ -372,6 +372,9 @@ struct Decoder {
     hardware: bool,
     audio: Option<AudioDec>,
     pkt: *mut AVPacket,
+    /// Video packets read while the picture queue was full (reading goes on to feed the sound);
+    /// compressed, so small, unlike decoded pictures.
+    pending: VecDeque<*mut AVPacket>,
     frame: *mut AVFrame,
     sw: *mut AVFrame,
     sws: Option<(*mut SwsContext, [c_int; 5])>,
@@ -389,6 +392,7 @@ impl Drop for Decoder {
                 (api.sws_freeContext)(sws);
             }
             self.drop_audio();
+            self.clear_pending();
             (api.av_frame_free)(&mut self.frame);
             (api.av_frame_free)(&mut self.sw);
             (api.av_packet_free)(&mut self.pkt);
@@ -451,6 +455,7 @@ impl Decoder {
                 hardware: false,
                 audio: None,
                 pkt: (api.av_packet_alloc)(),
+                pending: VecDeque::new(),
                 frame: (api.av_frame_alloc)(),
                 sw: (api.av_frame_alloc)(),
                 sws: None,
@@ -557,6 +562,31 @@ impl Decoder {
         Ok(())
     }
 
+    fn clear_pending(&mut self) {
+        for mut p in self.pending.drain(..) {
+            unsafe { (self.api.av_packet_free)(&mut p) };
+        }
+    }
+
+    /// Decode waiting video packets while the picture queue has room (`all`: regardless, at the
+    /// end of the file).
+    unsafe fn decode_pending(&mut self, shared: &Shared, target: (u32, u32), all: bool) {
+        loop {
+            let room = shared.state.lock().is_ok_and(|s| s.frames.len() < QUEUE);
+            if !(room || all) {
+                return;
+            }
+            let Some(mut p) = self.pending.pop_front() else {
+                return;
+            };
+            unsafe {
+                (self.api.avcodec_send_packet)(self.dec, p);
+                (self.api.av_packet_free)(&mut p);
+                self.receive_video(shared, target);
+            }
+        }
+    }
+
     fn drop_audio(&mut self) {
         if let Some(mut a) = self.audio.take() {
             unsafe {
@@ -605,6 +635,7 @@ impl Decoder {
             };
             unsafe {
                 if let Some((t, _)) = seek {
+                    self.clear_pending();
                     let ts = (t / self.tb) as i64;
                     (api.av_seek_frame)(self.fmt, self.stream, ts, AVSEEK_FLAG_BACKWARD);
                     (api.avcodec_flush_buffers)(self.dec);
@@ -612,10 +643,13 @@ impl Decoder {
                         (api.avcodec_flush_buffers)(a.dec);
                     }
                 }
+                // Waiting video first, as far as the picture queue has room.
+                self.decode_pending(shared, target, false);
                 // One packet.
                 let r = (api.av_read_frame)(self.fmt, self.pkt);
                 if r < 0 {
                     // End: drain the decoder, then loop short clips or stop.
+                    self.decode_pending(shared, target, true);
                     (api.avcodec_send_packet)(self.dec, std::ptr::null());
                     self.receive_video(shared, target);
                     (api.avcodec_flush_buffers)(self.dec);
@@ -658,7 +692,12 @@ impl Decoder {
                     continue;
                 }
                 let idx = (*self.pkt).stream_index;
-                if idx == self.stream {
+                let full = shared.state.lock().is_ok_and(|s| s.frames.len() >= QUEUE);
+                if idx == self.stream && (full || !self.pending.is_empty()) {
+                    // No room for more pictures: keep the packet (compressed) for later.
+                    self.pending.push_back((api.av_packet_clone)(self.pkt));
+                    (api.av_packet_unref)(self.pkt);
+                } else if idx == self.stream {
                     (api.avcodec_send_packet)(self.dec, self.pkt);
                     (api.av_packet_unref)(self.pkt);
                     self.receive_video(shared, target);
