@@ -13,6 +13,10 @@ dependencies = [
 [[package]]
 name = "lumita-core"
 version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "lumita-media"
