@@ -196,13 +196,9 @@ impl Library {
         Ok(lib)
     }
 
-    /// The default location: `%LOCALAPPDATA%\Lumita`.
+    /// Lumita's data folder ([`crate::data_dir`]).
     pub fn default_dir() -> Option<PathBuf> {
-        // LUMITA_DATA: another library folder (development and tests).
-        if let Some(d) = std::env::var_os("LUMITA_DATA") {
-            return Some(PathBuf::from(d));
-        }
-        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Lumita"))
+        crate::data_dir()
     }
 
     pub fn sources(&self) -> Vec<PathBuf> {

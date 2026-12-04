@@ -18,7 +18,8 @@ AppSupportURL=https://github.com/Vapor-ex/Lumita/issues
 DefaultDirName={autopf}\Lumita
 DefaultGroupName=Lumita Photos
 DisableProgramGroupPage=yes
-DisableDirPage=yes
+; The folder can be chosen (another drive, for example); upgrades keep it.
+DisableDirPage=no
 ; Per user: installs to %LOCALAPPDATA%\Programs\Lumita and writes only to HKEY_CURRENT_USER.
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -45,6 +46,11 @@ Source: "..\README.md"; DestDir: "{app}"
 ; Third-party licenses of the bundled native libraries (from the Native libraries workflow).
 Source: "{#SourceDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: skipifsourcedoesntexist recursesubdirs
 
+[Dirs]
+; Installed outside the usual place: Lumita keeps its data (library index, thumbnails, the
+; originals cache) next to itself, so nothing large lands on the system drive. Kept on uninstall.
+Name: "{app}\data"; Check: OutsideDefaultFolder; Flags: uninsneveruninstall
+
 [Icons]
 Name: "{autoprograms}\Lumita Photos"; Filename: "{app}\Lumita.exe"; AppUserModelID: "VaporEx.Lumita"
 
@@ -56,3 +62,9 @@ Filename: "ms-settings:defaultapps?registeredAppUser=Lumita%20Photos"; Descripti
 
 [UninstallRun]
 Filename: "{app}\Lumita.exe"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "Unregister"
+
+[Code]
+function OutsideDefaultFolder: Boolean;
+begin
+  Result := CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\Lumita')) <> 0;
+end;
