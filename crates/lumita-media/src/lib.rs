@@ -6,6 +6,7 @@ pub mod ffmpeg;
 pub mod heif;
 pub mod metadata;
 pub mod orientation;
+pub mod raw;
 pub mod rotate;
 pub mod tiles;
 pub mod video;

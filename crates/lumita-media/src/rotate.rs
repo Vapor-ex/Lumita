@@ -50,6 +50,11 @@ pub fn find_jpeg_orientation(bytes: &[u8]) -> Option<JpegOrientation> {
 }
 
 /// In a TIFF block: offset of the orientation value, byte order and value.
+/// The orientation in a TIFF block's first IFD (TIFF-based RAW files start with one).
+pub(crate) fn tiff_ifd0_orientation(tiff: &[u8]) -> Option<Orientation> {
+    ifd0_orientation(tiff).map(|(_, _, o)| o)
+}
+
 fn ifd0_orientation(tiff: &[u8]) -> Option<(usize, bool, Orientation)> {
     let be = match tiff.get(0..2)? {
         b"MM" => true,

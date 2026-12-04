@@ -87,6 +87,8 @@ pub struct Photo {
     pub container: Container,
     /// Embedded ICC profile; `None` means sRGB.
     profile: Option<IWICColorContext>,
+    /// For RAW: the embedded JPEG that `frame` reads from memory (must outlive it).
+    _bytes: Option<Vec<u8>>,
 }
 
 impl Photo {
@@ -165,6 +167,9 @@ impl Codec {
         if heic {
             return self.open_heif(path);
         }
+        if crate::raw::is_raw(path) {
+            return self.open_raw(path);
+        }
         unsafe {
             let dec = self.f.CreateDecoderFromFilename(
                 &HSTRING::from(path.as_os_str()),
@@ -186,6 +191,42 @@ impl Codec {
                 orientation,
                 container,
                 profile,
+                _bytes: None,
+            })
+        }
+    }
+
+    /// RAW: the camera's embedded JPEG preview (LibRaw), opened like any JPEG, so scaled JPEG
+    /// decoding, tiles and color management apply; the orientation comes from the RAW file.
+    fn open_raw(&self, path: &Path) -> Result<Photo> {
+        let fail = |e: String| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e);
+        let raw = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
+        let jpeg = crate::raw::embedded_jpeg(&raw).map_err(fail)?;
+        unsafe {
+            let stream = self.f.CreateStream()?;
+            stream.InitializeFromMemory(&jpeg)?;
+            let dec = self.f.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )?;
+            let frame = dec.GetFrame(0)?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h)?;
+            let orientation = crate::raw::tiff_orientation(&raw)
+                .or_else(|| read_orientation(&frame).map(Orientation::from_exif))
+                .unwrap_or_default();
+            let profile = color::embedded_profile(&self.f, &frame);
+            Ok(Photo {
+                frame: Some(frame),
+                heif: None,
+                width: w,
+                height: h,
+                orientation,
+                container: Container::Jpeg,
+                profile,
+                // The stream reads from this buffer; moving the Vec keeps its heap allocation.
+                _bytes: Some(jpeg),
             })
         }
     }
@@ -209,6 +250,7 @@ impl Codec {
             orientation: Orientation::Normal,
             container: Container::Heif,
             profile,
+            _bytes: None,
         })
     }
 
