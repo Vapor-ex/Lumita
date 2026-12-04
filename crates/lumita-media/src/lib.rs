@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod orientation;
 pub mod raw;
 pub mod rotate;
+pub mod shell;
 pub mod tiles;
 pub mod video;
 

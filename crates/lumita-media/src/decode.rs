@@ -215,10 +215,7 @@ impl Codec {
     /// one, and for cloud files that are not on this PC (reading would download them).
     pub fn date_taken_of(&self, path: &Path) -> Option<String> {
         use std::io::Read;
-        use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_OFFLINE, _RECALL_ON_OPEN, _RECALL_ON_DATA_ACCESS.
-        const NOT_LOCAL: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
-        if std::fs::metadata(path).ok()?.file_attributes() & NOT_LOCAL != 0 {
+        if crate::shell::is_cloud_only(path) {
             return None;
         }
         let mut head = Vec::with_capacity(128 * 1024);
@@ -383,8 +380,15 @@ impl Codec {
             let mut src = self.reduced_source(p, tw, th)?;
             let (mut sw, mut sh) = (0, 0);
             src.GetSize(&mut sw, &mut sh)?;
-            if sw > tw * 2 {
-                // Not a JPEG: shrink large photos on the CPU anyway, so the upload stays small.
+            // HEIC is decoded whole (libde265 cannot scale), so shrink it whenever it is clearly
+            // larger: 12 MP at full size fills the GPU memory budget three times faster. Other
+            // formats only when much larger; the GPU does the rest of the way.
+            let limit = if p.container == Container::Heif {
+                tw + tw / 4
+            } else {
+                tw * 2
+            };
+            if sw > limit {
                 let s = self.f.CreateBitmapScaler()?;
                 s.Initialize(&src, tw, th, WICBitmapInterpolationModeFant)?;
                 src = s.cast()?;

@@ -53,7 +53,19 @@ pub struct Decoded {
     pub kind: Kind,
     pub image: Image,
     pub orientation: Orientation,
+    /// The source's size as displayed (after orientation); `None` for the shell's thumbnail of
+    /// a cloud file, whose real size is not known until it is downloaded.
+    pub size: Option<(u32, u32)>,
 }
+
+/// A request that could not be served (unreadable file, cloud file that cannot be downloaded).
+pub struct Failed {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub error: String,
+}
+
+pub type Outcome = Result<Decoded, Failed>;
 
 impl Kind {
     /// Lower is sooner: previews (instant feedback), then sharp photos, then full resolution and
@@ -85,7 +97,7 @@ struct Shared {
 
 pub struct Worker {
     shared: Arc<Shared>,
-    pub results: Receiver<Decoded>,
+    pub results: Receiver<Outcome>,
     generation: Arc<AtomicU64>,
 }
 
@@ -107,8 +119,8 @@ fn thread_count() -> usize {
 }
 
 /// Decode one photo request.
-fn decode_photo(codec: &Codec, req: &Request) -> Option<Decoded> {
-    let photo = codec.open(&req.path).ok()?;
+fn decode_photo(codec: &Codec, req: &Request) -> windows::core::Result<Decoded> {
+    let photo = codec.open(&req.path)?;
     let image = match req.kind {
         Kind::Preview => codec
             .embedded_preview(&photo)
@@ -120,21 +132,40 @@ fn decode_photo(codec: &Codec, req: &Request) -> Option<Decoded> {
             .embedded_preview(&photo)
             .map(Ok)
             .unwrap_or_else(|| codec.decode_scaled(&photo, n, n)),
-        Kind::Strip { .. } | Kind::StripFrame { .. } => return None,
-    }
-    .ok()?;
-    Some(Decoded {
+        Kind::Strip { .. } | Kind::StripFrame { .. } => {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+    }?;
+    Ok(Decoded {
         path: req.path.clone(),
         kind: req.kind.clone(),
         image,
         orientation: photo.orientation,
+        size: Some(photo.display_size()),
+    })
+}
+
+/// A cloud file's thumbnail from the shell (the provider's own; nothing is downloaded).
+fn cloud_thumbnail(req: &Request) -> Option<Decoded> {
+    let px = match req.kind {
+        Kind::Thumb(n) => n,
+        Kind::Preview => 512,
+        _ => return None,
+    };
+    let image = lumita_media::shell::thumbnail(&req.path, px).ok()?;
+    Some(Decoded {
+        path: req.path.clone(),
+        kind: req.kind.clone(),
+        image,
+        orientation: Orientation::Normal,
+        size: None,
     })
 }
 
 fn run(
     shared: Arc<Shared>,
     current: Arc<AtomicU64>,
-    out: Sender<Decoded>,
+    out: Sender<Outcome>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     let Ok(mut codec) = Codec::new() else { return };
@@ -173,10 +204,29 @@ fn run(
         if req.generation < current.load(Ordering::Acquire) {
             continue;
         }
-        let done = if is_video(&req.path) {
-            decode_video(&req)
+        // Thumbnails and previews of cloud files come from the shell: reading the file would
+        // download it. Opening one (the sharp stage) downloads it, as any app would.
+        let cloud = matches!(req.kind, Kind::Thumb(_) | Kind::Preview)
+            && lumita_media::shell::is_cloud_only(&req.path);
+        let done: Vec<Outcome> = if cloud {
+            cloud_thumbnail(&req).into_iter().map(Ok).collect()
+        } else if is_video(&req.path) {
+            let frames = decode_video(&req);
+            if frames.is_empty() && matches!(req.kind, Kind::Screen(..)) {
+                vec![Err(Failed {
+                    path: req.path.clone(),
+                    kind: req.kind.clone(),
+                    error: "video could not be read".into(),
+                })]
+            } else {
+                frames.into_iter().map(Ok).collect()
+            }
         } else {
-            decode_photo(&codec, &req).into_iter().collect()
+            vec![decode_photo(&codec, &req).map_err(|e| Failed {
+                path: req.path.clone(),
+                kind: req.kind.clone(),
+                error: e.message(),
+            })]
         };
         for d in done {
             if out.send(d).is_err() {
@@ -194,12 +244,15 @@ fn decode_video(req: &Request) -> Vec<Decoded> {
     let Ok(mut v) = VideoFile::open(&req.path) else {
         return Vec::new();
     };
-    let orientation = v.info().orientation;
+    let info = v.info();
+    let orientation = info.orientation;
+    let size = Some(orientation.display_size(info.width, info.height));
     let one = |image: Image, kind: Kind| Decoded {
         path: req.path.clone(),
         kind,
         image,
         orientation,
+        size,
     };
     match req.kind {
         Kind::Preview => v
@@ -329,7 +382,12 @@ mod tests {
             path: a.clone(),
             kind: Kind::Screen(32, 32),
         });
-        let r = w.results.recv_timeout(Duration::from_secs(10)).unwrap();
+        let r = w
+            .results
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .ok()
+            .unwrap();
         assert_eq!(
             (r.path.clone(), r.kind.clone()),
             (a.clone(), Kind::Screen(32, 32))
@@ -352,7 +410,12 @@ mod tests {
             path: b.clone(),
             kind: Kind::Thumb(16),
         });
-        let r = w.results.recv_timeout(Duration::from_secs(10)).unwrap();
+        let r = w
+            .results
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .ok()
+            .unwrap();
         assert_eq!(
             (r.path.clone(), r.kind.clone()),
             (b.clone(), Kind::Thumb(16))
@@ -360,7 +423,6 @@ mod tests {
         assert!(w.results.recv_timeout(Duration::from_millis(300)).is_err());
         assert_eq!(woken.load(Ordering::Relaxed), 2);
 
-        // Unreadable files are skipped, not fatal.
         w.request(Request {
             generation: w.generation(),
             path: dir.join("missing.jpg"),
@@ -371,8 +433,13 @@ mod tests {
             path: a.clone(),
             kind: Kind::Preview,
         });
-        let r = w.results.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(r.kind, Kind::Preview);
+        // Unreadable files come back as failures (the viewer says so), in any order with the rest.
+        let mut got: Vec<Outcome> = (0..2)
+            .map(|_| w.results.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        got.sort_by_key(|o| o.is_ok());
+        assert!(matches!(&got[0], Err(f) if f.path.ends_with("missing.jpg")));
+        assert!(matches!(&got[1], Ok(d) if d.kind == Kind::Preview && d.size == Some((64, 48))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -401,7 +468,12 @@ mod tests {
             path: clip.clone(),
             kind: Kind::Thumb(64),
         });
-        let r = w.results.recv_timeout(Duration::from_secs(10)).unwrap();
+        let r = w
+            .results
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .ok()
+            .unwrap();
         assert_eq!(r.kind, Kind::Thumb(64));
         assert_eq!((r.image.width, r.image.height), (64, 48));
         w.request(Request {
@@ -413,6 +485,8 @@ mod tests {
             let k = w
                 .results
                 .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .ok()
                 .unwrap()
                 .kind;
             assert!(
