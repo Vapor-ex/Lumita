@@ -1,0 +1,5 @@
+# Link the C runtime statically, so Lumita.exe runs without the Visual C++ redistributable
+# (docs/design.md §14). Revisit when native DLLs (built with /MD) are linked: their CRT state
+# must not cross the boundary.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
