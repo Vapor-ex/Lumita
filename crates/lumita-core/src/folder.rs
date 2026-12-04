@@ -42,6 +42,64 @@ pub fn listing(path: &Path) -> std::io::Result<(Vec<PathBuf>, usize)> {
     Ok((files, index))
 }
 
+/// Filmstrip order (design §5.3): by date taken, then by name. `date` gives a sortable date
+/// (`"YYYY:MM:DD HH:MM:SS"`, as EXIF writes it); files without one use their modified time, so
+/// screenshots and downloads fall between the photos taken around the same time. `current` is
+/// the opened photo's index before sorting; its new index is returned.
+pub fn sort_by_date(
+    files: &mut [PathBuf],
+    current: usize,
+    mut date: impl FnMut(&Path) -> Option<String>,
+) -> usize {
+    let opened = files.get(current).cloned();
+    let mut keyed: Vec<(String, PathBuf)> = files
+        .iter()
+        .map(|p| {
+            let d = date(p)
+                .or_else(|| modified(p))
+                .unwrap_or_else(|| "9999".into());
+            (d, p.clone())
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| natural_cmp(&file_name(&a.1), &file_name(&b.1)))
+    });
+    for (slot, (_, p)) in files.iter_mut().zip(keyed) {
+        *slot = p;
+    }
+    opened
+        .and_then(|o| files.iter().position(|p| *p == o))
+        .unwrap_or(0)
+}
+
+/// A file's modified time as `"YYYY:MM:DD HH:MM:SS"` (UTC).
+fn modified(p: &Path) -> Option<String> {
+    let t = std::fs::metadata(p).ok()?.modified().ok()?;
+    let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some(exif_date(secs))
+}
+
+/// Seconds since 1970 as an EXIF-style date (days-to-civil, H. Hinnant's algorithm).
+fn exif_date(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}:{m:02}:{d:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -136,6 +194,31 @@ mod tests {
                 "IMG_10.jpg"
             ]
         );
+    }
+
+    #[test]
+    fn exif_dates_from_seconds() {
+        assert_eq!(exif_date(0), "1970:01:01 00:00:00");
+        assert_eq!(exif_date(951_782_400), "2000:02:29 00:00:00");
+        assert_eq!(exif_date(1_798_761_599), "2026:12:31 23:59:59");
+    }
+
+    #[test]
+    fn sorted_by_date_then_name_and_current_follows() {
+        let mut files: Vec<PathBuf> = ["c.jpg", "a.jpg", "b.jpg", "d.jpg"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let dates = |p: &Path| match p.to_str() {
+            Some("a.jpg") => Some("2024:05:01 10:00:00".to_string()),
+            Some("b.jpg") => Some("2023:01:01 08:00:00".to_string()),
+            Some("c.jpg") | Some("d.jpg") => Some("2024:05:01 10:00:00".to_string()),
+            _ => None,
+        };
+        let current = sort_by_date(&mut files, 0, dates); // "c.jpg" was opened
+        let names: Vec<_> = files.iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(names, ["b.jpg", "a.jpg", "c.jpg", "d.jpg"]);
+        assert_eq!(current, 2);
     }
 
     #[test]

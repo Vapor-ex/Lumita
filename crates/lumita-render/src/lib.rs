@@ -2,5 +2,6 @@
 
 pub mod chrome;
 pub mod display;
+pub mod filmstrip;
 pub mod gfx;
 pub mod sizing;
