@@ -59,7 +59,7 @@ One window, two modes.
 
 **Library mode** (the round Library button, top left):
 
-The library panel slides in from the left as a floating frosted panel, and the photo you were viewing shrinks into its tile in the photo grid, which takes over the window. Clicking any photo flies it back out into the viewer and folds the panel away. There is no separate library window.
+The library panel slides in from the left as a floating frosted panel (drawn with Direct2D like the viewer; decision 34), and the photo you were viewing shrinks into its tile in the photo grid, which takes over the window. Clicking any photo flies it back out into the viewer and folds the panel away. There is no separate library window.
 
 ```
 ┌──────────────────────────────────────────────────────────┐
