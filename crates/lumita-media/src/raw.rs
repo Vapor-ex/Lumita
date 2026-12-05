@@ -2,6 +2,8 @@
 //! usually full size; full RAW decoding with LibRaw comes later. LibRaw (`raw_r.dll`, the
 //! thread-safe build) is loaded at run time like libheif and FFmpeg.
 
+#![deny(clippy::undocumented_unsafe_blocks)] // FFI: every unsafe block states its invariant
+
 use std::ffi::{c_int, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -37,14 +39,18 @@ struct Api {
     close: unsafe extern "C" fn(P),
 }
 
-// SAFETY: function pointers into a DLL that stays loaded.
+// SAFETY: `Api` holds only function pointers into raw_r.dll (LibRaw's thread-safe build), which
+// is never unloaded; each LibRaw handle is created and used by one call of `embedded_jpeg`.
 unsafe impl Send for Api {}
+// SAFETY: as above; the pointers are read-only after loading.
 unsafe impl Sync for Api {}
 
 // The transmute targets are the field types of `Api` right below.
 #[allow(clippy::missing_transmute_annotations)]
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
+    // SAFETY: loads raw_r.dll from Lumita's folder and resolves the six exports used, with the
+    // signatures of LibRaw's C API (libraw.h); a missing export leaves RAW support off.
     API.get_or_init(|| unsafe {
         let dll = crate::heif::native_dirs()
             .into_iter()
@@ -76,6 +82,11 @@ pub fn available() -> bool {
 /// The camera's embedded JPEG preview, as JPEG bytes (decoded by WIC like any JPEG).
 pub fn embedded_jpeg(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let api = api().ok_or("RAW support (LibRaw) is not installed")?;
+    // SAFETY: the handle lives only inside this block and is closed on every path. `bytes`
+    // outlives `open_buffer`'s use of it (LibRaw reads it before `close`). The processed image
+    // is read with LibRaw's `libraw_processed_image_t` layout (int type; ushort height, width,
+    // colors, bits; uint data_size; data at offset 16), unaligned, and copied out before
+    // `clear_mem` frees it.
     unsafe {
         let lr = (api.init)(0);
         if lr.is_null() {

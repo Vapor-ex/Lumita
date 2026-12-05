@@ -2,6 +2,8 @@
 //! time (fast keyframe seek for scrubbing, exact seek on release), and the evenly spaced frames of
 //! the filmstrip's frame strip. Playback with D3D11VA and audio builds on this (#20).
 
+#![deny(clippy::undocumented_unsafe_blocks)] // FFI: every unsafe block states its invariant
+
 use std::ffi::{CString, c_int};
 use std::path::Path;
 
@@ -62,11 +64,16 @@ pub struct VideoFile {
     info: VideoInfo,
 }
 
-// SAFETY: one thread uses a VideoFile at a time (the worker that opened it).
+// SAFETY: FFmpeg's format and codec contexts may move between threads but must not be used
+// from two at once; `VideoFile` is not `Sync` and its methods take `&mut self`, so only its
+// current owner (one decode worker) uses it.
 unsafe impl Send for VideoFile {}
 
 impl Drop for VideoFile {
     fn drop(&mut self) {
+        // SAFETY: each object was allocated by FFmpeg in `open` and is freed once; the free
+        // functions take a pointer to the pointer and null it, so a failed `open` (some still
+        // null) is fine.
         unsafe {
             (self.api.av_frame_free)(&mut self.frame);
             (self.api.av_frame_free)(&mut self.last);
@@ -87,6 +94,9 @@ impl VideoFile {
         // FFmpeg's file protocol takes UTF-8 paths on Windows.
         let url =
             CString::new(path.to_str().ok_or("path is not Unicode")?).map_err(|e| e.to_string())?;
+        // SAFETY: `fmt` is owned by `me` right after opening, so every early return drops it
+        // through `Drop`. Stream and parameter pointers are read only while `fmt` is open, and
+        // the stream index comes from `av_find_best_stream` (checked non-negative).
         unsafe {
             let mut fmt = std::ptr::null_mut();
             let r = (api.avformat_open_input)(
@@ -199,6 +209,9 @@ impl VideoFile {
         let tb = q(self.time_base);
         let target = (secs / tb) as i64;
         let half_frame = self.info.fps.map_or(0.0, |f| 0.5 / f);
+        // SAFETY: the contexts are open (`&mut self`). `last` keeps a counted reference to the
+        // previous frame, so the frame returned at the end of the file is still valid (it was
+        // once released early: the 0.1 crash at EOF).
         unsafe {
             (api.av_seek_frame)(self.fmt, self.stream, target, AVSEEK_FLAG_BACKWARD);
             (api.avcodec_flush_buffers)(self.dec);
@@ -263,6 +276,9 @@ impl VideoFile {
     /// A decoded frame as BGRA, scaled to fit the box.
     fn convert(&self, frame: *const AVFrame, max_w: u32, max_h: u32) -> Result<Image, String> {
         let api = self.api;
+        // SAFETY: `frame` is a decoded frame owned by `self` (checked for data). The scaler reads
+        // its planes with their own strides and writes exactly `dh` rows of `stride` bytes into
+        // `pixels`, allocated for that size; it is freed before returning.
         unsafe {
             let f = &*frame;
             if f.data[0].is_null() {
@@ -338,6 +354,8 @@ pub mod testing {
     pub fn write_test_video(path: &Path, frames: i64, fps: i32) -> Result<(), String> {
         let api = ffmpeg::api().ok_or("no ffmpeg")?;
         let url = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: (test helper) the frame's planes are written within `linesize × rows` as
+        // allocated by `av_frame_get_buffer`; every context is freed before returning.
         unsafe {
             let mut oc = std::ptr::null_mut();
             (api.avformat_alloc_output_context2)(
