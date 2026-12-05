@@ -3,7 +3,7 @@
 How Lumita gets built: the order of work, the code layout, and the working rules. The *what* and *why* are in [design.md](design.md); progress is tracked on GitHub.
 
 - **Board:** [Lumita roadmap](https://github.com/users/Vapor-ex/projects/1) (all issues)
-- **Milestones:** [Spike](https://github.com/Vapor-ex/Lumita/milestone/1) → [0.1 Viewer](https://github.com/Vapor-ex/Lumita/milestone/2) → [0.2 Library](https://github.com/Vapor-ex/Lumita/milestone/3) → [0.3 Smart](https://github.com/Vapor-ex/Lumita/milestone/4) → [0.4 Edits & polish](https://github.com/Vapor-ex/Lumita/milestone/5) → [0.5 People](https://github.com/Vapor-ex/Lumita/milestone/6)
+- **Milestones:** [Spike](https://github.com/Vapor-ex/Lumita/milestone/1) → [0.1 Viewer](https://github.com/Vapor-ex/Lumita/milestone/2) → [0.2 Library](https://github.com/Vapor-ex/Lumita/milestone/3) → [0.3 Essentials](https://github.com/Vapor-ex/Lumita/milestone/4) → [0.4 Smart & more](https://github.com/Vapor-ex/Lumita/milestone/5)
 
 ## Order of work
 
@@ -12,9 +12,8 @@ How Lumita gets built: the order of work, the code layout, and the working rules
 | **Spike: Rust + WinUI** | Prove the technical route before building | `docs/spike-report.md` with measured results and a go/no-go on WinUI from Rust |
 | **0.1 Viewer** | Replace Photo Viewer for double-clicks | Viewer budgets met ([design §12](design.md#12-performance-budgets)); JPEG, PNG, HEIC, RAW previews and video; rotate and delete; MSIX with Set default; first release on GitHub and winget |
 | **0.2 Library** | Bring back a local photo library | Sources, identity and change detection tested; years / months / all; albums; fly transition |
-| **0.3 Smart** | Search and automatic collections | On-device search; screenshots, Live Photos, travel; better heroes |
-| **0.4 Edits & polish** | The Windows Photos editing basics | Crop, adjustments, save in place or copy, revert; slideshow, wallpaper, print, share |
-| **0.5 People** | Opt-in face grouping | Off by default; forget-all works |
+| **0.3 Essentials** | Simple edits, sharing, timeline and albums: the build shown publicly | Crop, straighten, rotate, mirror, filters, adjustments; save, revert; copy, share, slideshow, wallpaper, print; Years and Months; albums |
+| **0.4 Smart & more** | Search, automatic collections and the rest | On-device search; places and travel; better heroes; opt-in People; video trim; change journal |
 
 Issues for the spike, 0.1 and 0.2 are detailed; later milestones have one issue per feature, to be broken down when their turn comes.
 
@@ -30,7 +29,7 @@ Lumita/
 │   ├── lumita-media/    decoding, color, thumbnails, metadata (WIC, libheif, LibRaw, FFmpeg)
 │   ├── lumita-render/   window shell, Direct3D/Direct2D/DirectComposition, viewer and grid drawing
 │   ├── lumita-ui/       reserved for WinUI, should a later feature need it (unused: panels are drawn, decisions 33-34)
-│   └── lumita-smart/    on-device models (0.3)
+│   └── lumita-smart/    on-device models (0.4)
 ├── spikes/              throwaway experiments for the spike milestone
 ├── packaging/           MSIX manifest and assets
 ├── vcpkg.json           native libraries (from 0.1)

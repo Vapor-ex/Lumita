@@ -419,9 +419,8 @@ Measured on a mid-range laptop with an SSD (the test machine: Intel Core with in
 
 1. **Viewer (version 0.1):** borderless window, natural sizing, progressive display, zoom and pan, filmstrip (folder), auto-hide and immersive, info panel, lossless rotate (saved in place), delete to the Recycle Bin with undo, JPEG/PNG/HEIC/RAW preview/video, MSIX with "Set default".
 2. **Library (0.2):** sources and first launch, index with identity and change detection, folders, years / months / all, albums, favorites, pins, recents, viewer ↔ library fly animation.
-3. **Smart (0.3):** search, screenshots, Live Photos, places and travel, quality scores and better mosaics, "Prepare library now".
-4. **Edits and polish (0.4):** crop, straighten, light and color, save in place or as a copy, revert to original, slideshow, wallpaper, print.
-5. **People (0.5):** opt-in faces.
+3. **Essentials (0.3), the build shown publicly:** crop (free or standard shapes), straighten and rotate by any angle, mirror, preset filters, light and color; save in place or as a copy, revert to original; copy, duplicate, share; slideshow, wallpaper, print; Years and Months; albums, pins, recents (decision 36).
+4. **Smart and more (0.4):** search, screenshots, Live Photos, places and travel, quality scores and better heroes, opt-in People, "Prepare library now"; video trim; the change journal and cross-volume identity.
 
 ## 17. Open questions
 
