@@ -211,19 +211,25 @@ fn run(
             let image = lumita_core::library::read_thumb(&req.path, offset, len)
                 .ok()
                 .and_then(|jpeg| codec.decode_bytes(&jpeg).ok());
-            if let Some(image) = image {
-                let d = Decoded {
+            let result = match image {
+                Some(image) => Ok(Decoded {
                     path: req.path.clone(),
                     kind: req.kind.clone(),
                     image,
                     orientation: Orientation::Normal,
                     size: None,
-                };
-                if out.send(Ok(d)).is_err() {
-                    return;
-                }
-                wake();
+                }),
+                // Reported, so the library makes this thumbnail again.
+                None => Err(Failed {
+                    path: req.path.clone(),
+                    kind: req.kind.clone(),
+                    error: "library thumbnail unreadable".into(),
+                }),
+            };
+            if out.send(result).is_err() {
+                return;
             }
+            wake();
             continue;
         }
         // Thumbnails and previews of cloud files come from the shell: reading the file would

@@ -1383,6 +1383,13 @@ impl App {
             f.path.display(),
             f.error
         ));
+        // A library thumbnail that cannot be read: the library makes it again.
+        if let Kind::Packed { id, .. } = f.kind {
+            if let Some(l) = &self.library {
+                l.reindex(vec![id]);
+            }
+            return Ok(());
+        }
         let on_screen = self.current.as_ref().is_some_and(|c| c.path == f.path);
         if !on_screen || !matches!(f.kind, Kind::Screen(..)) {
             return Ok(());

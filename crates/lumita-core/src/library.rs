@@ -83,6 +83,8 @@ pub struct Progress {
 enum Job {
     SetSources(Vec<PathBuf>),
     Rescan,
+    /// Thumbnails that failed to decode: index these again.
+    Reindex(Vec<i64>),
     Favorite(i64, bool),
     Quit,
 }
@@ -339,6 +341,11 @@ impl Library {
         self.dir.join("thumbs").join(format!("pack-{pack}.bin"))
     }
 
+    /// A tile's thumbnail could not be read or decoded: make it again.
+    pub fn reindex(&self, ids: Vec<i64>) {
+        let _ = self.jobs.send(Job::Reindex(ids));
+    }
+
     /// Re-check every source now.
     pub fn rescan(&self) {
         let _ = self.jobs.send(Job::Rescan);
@@ -564,7 +571,12 @@ impl Indexer {
                         *w = self.sources();
                     }
                     self.purge();
+                    self.verify_thumbs();
                     self.scan();
+                    dirty = true;
+                }
+                Some(Job::Reindex(ids)) => {
+                    self.forget_thumbs(&ids);
                     dirty = true;
                 }
                 Some(Job::Favorite(id, on)) => {
@@ -601,6 +613,10 @@ impl Indexer {
     }
 
     fn set_sources(&mut self, list: &[PathBuf]) -> rusqlite::Result<()> {
+        // One spelling per folder (`C:/a/` and `c:\A` are the same folder), so choosing the same
+        // folder again never drops and re-indexes it.
+        let list: Vec<PathBuf> = list.iter().map(|p| normalize(p)).collect();
+        let same = |a: &str, b: &Path| same_folder(Path::new(a), b);
         let tx = self.db.transaction()?;
         let old: Vec<(i64, String)> = {
             let mut st = tx.prepare("SELECT id, path FROM sources")?;
@@ -609,16 +625,19 @@ impl Indexer {
                 .collect()
         };
         for (id, p) in &old {
-            if !list.iter().any(|l| l.display().to_string() == *p) {
+            if !list.iter().any(|l| same(p, l)) {
                 tx.execute("DELETE FROM assets WHERE source = ?1", params![id])?;
                 tx.execute("DELETE FROM sources WHERE id = ?1", params![id])?;
             }
         }
-        for p in list {
-            tx.execute(
-                "INSERT OR IGNORE INTO sources(path) VALUES (?1)",
-                params![p.display().to_string()],
-            )?;
+        for p in &list {
+            let known = old.iter().any(|(_, o)| same(o, p));
+            if !known {
+                tx.execute(
+                    "INSERT INTO sources(path) VALUES (?1)",
+                    params![p.display().to_string()],
+                )?;
+            }
         }
         tx.commit()
     }
@@ -927,15 +946,103 @@ impl Indexer {
             self.pack = Some(Pack { n, file, len });
         }
         let p = self.pack.as_mut()?;
-        let at = p.len;
-        p.file.write_all(&jpeg).ok()?;
-        p.len += jpeg.len() as u64;
-        Some((p.n, at, jpeg.len() as u32))
+        // Record where the bytes really go (the end of the file now), not a position kept in
+        // memory: if anything else ever wrote to this pack, a counted position would point the
+        // index at the wrong bytes.
+        let written = (|| {
+            use std::io::{Seek, SeekFrom};
+            let at = p.file.seek(SeekFrom::End(0))?;
+            p.file.write_all(&jpeg)?;
+            Ok::<u64, std::io::Error>(at)
+        })();
+        match written {
+            Ok(at) => {
+                p.len = at + jpeg.len() as u64;
+                Some((p.n, at, jpeg.len() as u32))
+            }
+            Err(_) => {
+                // Reopen next time (a partial write leaves bytes nothing points at, harmlessly).
+                self.pack = None;
+                None
+            }
+        }
     }
 
-    /// The pack to continue: the newest one of this index version.
+    /// Check every stored thumbnail against its pack: each must lie inside the file and start
+    /// and end like a JPEG. Broken ones (an interrupted write, a copy taken while Lumita was
+    /// writing) are forgotten and made again, instead of leaving tiles blank.
+    fn verify_thumbs(&mut self) {
+        use std::io::{Read, Seek, SeekFrom};
+        let rows: Vec<(i64, u32, u64, u32)> = self
+            .db
+            .prepare(
+                "SELECT id, thumb_pack, thumb_off, thumb_len FROM assets
+                 WHERE thumb_pack IS NOT NULL AND removed IS NULL ORDER BY thumb_pack, thumb_off",
+            )
+            .and_then(|mut st| {
+                st.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, i64>(1)? as u32,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u32,
+                    ))
+                })
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let mut bad = Vec::new();
+        let mut open: Option<(u32, std::fs::File, u64)> = None;
+        for (id, pack, off, len) in rows {
+            if open.as_ref().is_none_or(|(n, ..)| *n != pack) {
+                let path = self.dir.join("thumbs").join(format!("pack-{pack}.bin"));
+                open = std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|f| f.metadata().ok().map(|m| (pack, f, m.len())));
+            }
+            let ok = match &mut open {
+                Some((_, f, size)) if len >= 4 && off + u64::from(len) <= *size => {
+                    let mut head = [0u8; 2];
+                    let mut tail = [0u8; 2];
+                    f.seek(SeekFrom::Start(off)).is_ok()
+                        && f.read_exact(&mut head).is_ok()
+                        && f.seek(SeekFrom::Start(off + u64::from(len) - 2)).is_ok()
+                        && f.read_exact(&mut tail).is_ok()
+                        && head == [0xFF, 0xD8]
+                        && tail == [0xFF, 0xD9]
+                }
+                _ => false,
+            };
+            if !ok {
+                bad.push(id);
+            }
+        }
+        if !bad.is_empty() {
+            self.forget_thumbs(&bad);
+        }
+    }
+
+    /// Drop these assets' thumbnails and index them again.
+    fn forget_thumbs(&mut self, ids: &[i64]) {
+        let Ok(tx) = self.db.transaction() else {
+            return;
+        };
+        for id in ids {
+            let _ = tx.execute(
+                "UPDATE assets SET indexed = 0, thumb_pack = NULL, thumb_off = NULL,
+                 thumb_len = NULL WHERE id = ?1",
+                params![id],
+            );
+        }
+        let _ = tx.commit();
+        (self.wake)();
+    }
+
+    /// The pack to continue: the newest one of this index version, on disk or in the index
+    /// (a pack can exist before any row points into it).
     fn last_pack(&self) -> u32 {
-        self.db
+        let in_index = self
+            .db
             .query_row(
                 "SELECT MAX(thumb_pack) FROM assets WHERE thumb_pack >= ?1",
                 params![PACK_BASE],
@@ -943,7 +1050,22 @@ impl Indexer {
             )
             .ok()
             .flatten()
-            .unwrap_or(i64::from(PACK_BASE)) as u32
+            .map_or(PACK_BASE, |n| n as u32);
+        let on_disk = std::fs::read_dir(self.dir.join("thumbs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_prefix("pack-")?
+                    .strip_suffix(".bin")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .filter(|n| *n >= PACK_BASE)
+            .max()
+            .unwrap_or(PACK_BASE);
+        in_index.max(on_disk)
     }
 
     /// Once everything is indexed in this version, delete pack files of older versions (their
@@ -1040,6 +1162,25 @@ fn cover(w: u32, h: u32) -> (u32, u32) {
     )
 }
 
+/// A folder path in one spelling: backslashes, no trailing separator (except after a drive).
+fn normalize(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    let s = if trimmed.ends_with(':') {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    };
+    PathBuf::from(s)
+}
+
+/// Whether two folder paths name the same folder (spelling and case aside).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    normalize(a)
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&normalize(b).to_string_lossy())
+}
+
 /// Average color of an image (0xRRGGBB).
 fn average_color(img: &lumita_media::Image) -> i64 {
     let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
@@ -1119,6 +1260,15 @@ fn watch(watched: &Mutex<Vec<PathBuf>>, changed: &AtomicBool, quit: &AtomicBool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_spellings_compare_equal() {
+        let a = Path::new(r"C:\Users\a\Pictures");
+        assert!(same_folder(a, Path::new("C:/Users/a/Pictures/")));
+        assert!(same_folder(a, Path::new(r"c:\users\A\pictures")));
+        assert!(!same_folder(a, Path::new(r"C:\Users\a\Pictures2")));
+        assert_eq!(normalize(Path::new("E:/")), PathBuf::from(r"E:\"));
+    }
 
     #[test]
     fn dates_round_trip() {
@@ -1207,6 +1357,38 @@ mod tests {
         wait_for(&lib, |l| l.find(&src.join("Trip").join("c.png")) == Some(b));
         assert!(lib.is_favorite(b));
         assert_eq!(lib.tiles(&Collection::Favorites).len(), 1);
+
+        // A thumbnail whose bytes are not what the index says (a copy taken mid-write, say) is
+        // noticed on the next launch check and made again.
+        let victim = lib.tiles(&Collection::All)[0].clone();
+        let (pack, off, _) = victim.thumb.unwrap();
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(lib.pack_path(pack))
+                .unwrap();
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.write_all(b"garbage!").unwrap();
+        }
+        lib.rescan();
+        wait_for(&lib, |l| {
+            l.tiles(&Collection::All)
+                .iter()
+                .find(|t| t.id == victim.id)
+                .is_some_and(|t| t.thumb.is_some_and(|th| th != victim.thumb.unwrap()))
+        });
+        let healed = lib
+            .tiles(&Collection::All)
+            .into_iter()
+            .find(|t| t.id == victim.id)
+            .unwrap();
+        let (p2, o2, l2) = healed.thumb.unwrap();
+        let jpeg = read_thumb(&lib.pack_path(p2), o2, l2).unwrap();
+        assert!(
+            codec.decode_bytes(&jpeg).is_ok(),
+            "the remade thumbnail decodes"
+        );
 
         // Deleted files leave the grid.
         std::fs::remove_file(src.join("a.png")).unwrap();
