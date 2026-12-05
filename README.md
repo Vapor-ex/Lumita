@@ -3,7 +3,7 @@
 <h1 align="center">Lumita</h1>
 
 <p align="center"><b>The photos app on Windows 11 — how it should be.</b><br>
-Fast, calm and local. Your photos, and nothing in the way.</p>
+Fast, calm and local. Your photos, videos, and nothing else.</p>
 
 <p align="center">
   <a href="https://github.com/Vapor-ex/Lumita/releases/latest"><img src="https://img.shields.io/github/v/release/Vapor-ex/Lumita?label=download&color=2b6cb0" alt="Latest release"></a>
