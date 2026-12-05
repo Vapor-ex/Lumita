@@ -12,6 +12,7 @@ mod info;
 mod instance;
 mod library_view;
 mod timing;
+mod win;
 mod worker;
 
 use std::path::PathBuf;

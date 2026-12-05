@@ -5,6 +5,8 @@
 //! Without sound, a wall clock does. A small presenter thread wakes the viewer exactly when the
 //! next picture is due.
 
+#![deny(clippy::undocumented_unsafe_blocks)] // FFI: every unsafe block states its invariant
+
 use std::collections::VecDeque;
 use std::ffi::{CString, c_int};
 use std::path::Path;
@@ -381,12 +383,16 @@ struct Decoder {
     info: VideoInfo,
 }
 
-// SAFETY: the decoder moves to its thread once and is only used there.
+// SAFETY: a `Decoder` owns FFmpeg contexts that may move between threads but not be shared; it
+// is created on the caller's thread, moved once into the decode thread, and used only there
+// (it is not `Sync`, and nothing else keeps its pointers).
 unsafe impl Send for Decoder {}
 
 impl Drop for Decoder {
     fn drop(&mut self) {
         let api = self.api;
+        // SAFETY: every context and buffer was allocated by FFmpeg for this decoder and is freed
+        // once; the free functions null the pointer they are given.
         unsafe {
             if let Some((sws, _)) = self.sws.take() {
                 (api.sws_freeContext)(sws);
@@ -404,10 +410,15 @@ impl Drop for Decoder {
 }
 
 /// FFmpeg asks which pixel format to decode to: the GPU's when offered.
+///
+/// # Safety
+/// Called by FFmpeg with `fmts` pointing to a list terminated by `AV_PIX_FMT_NONE` (its
+/// `get_format` contract).
 unsafe extern "C" fn pick_format(
     _ctx: *mut AVCodecContext,
     mut fmts: *const AVPixelFormat,
 ) -> AVPixelFormat {
+    // SAFETY: reads stop at the `AV_PIX_FMT_NONE` terminator FFmpeg guarantees.
     unsafe {
         let first = *fmts;
         while *fmts != AVPixelFormat::AV_PIX_FMT_NONE {
@@ -434,6 +445,9 @@ impl Decoder {
         let info = crate::video::VideoFile::open(path)?.info().clone();
         let url =
             CString::new(path.to_str().ok_or("path is not Unicode")?).map_err(|e| e.to_string())?;
+        // SAFETY: the format context is owned by `me` as soon as it is open, so every early
+        // return frees it through `Drop`. Streams are read by indices `av_find_best_stream`
+        // returned (checked non-negative); the GPU device reference is counted.
         unsafe {
             let mut fmt = std::ptr::null_mut();
             if (api.avformat_open_input)(
@@ -540,6 +554,8 @@ impl Decoder {
             return Ok(());
         };
         a.rate = rate;
+        // SAFETY: `out` is initialised by `av_channel_layout_default` before use and uninitialised
+        // after; the resampler is created for this audio decoder's own layout and format.
         unsafe {
             let mut out = std::mem::zeroed::<AVChannelLayout>();
             (api.av_channel_layout_default)(&mut out, CHANNELS as c_int);
@@ -564,13 +580,14 @@ impl Decoder {
 
     fn clear_pending(&mut self) {
         for mut p in self.pending.drain(..) {
+            // SAFETY: each pending packet is our own clone, freed once.
             unsafe { (self.api.av_packet_free)(&mut p) };
         }
     }
 
     /// Decode waiting video packets while the picture queue has room (`all`: regardless, at the
     /// end of the file).
-    unsafe fn decode_pending(&mut self, shared: &Shared, target: (u32, u32), all: bool) {
+    fn decode_pending(&mut self, shared: &Shared, target: (u32, u32), all: bool) {
         loop {
             let room = shared.state.lock().is_ok_and(|s| s.frames.len() < QUEUE);
             if !(room || all) {
@@ -579,6 +596,7 @@ impl Decoder {
             let Some(mut p) = self.pending.pop_front() else {
                 return;
             };
+            // SAFETY: `p` is our own packet clone, sent to our decoder and then freed once.
             unsafe {
                 (self.api.avcodec_send_packet)(self.dec, p);
                 (self.api.av_packet_free)(&mut p);
@@ -589,6 +607,7 @@ impl Decoder {
 
     fn drop_audio(&mut self) {
         if let Some(mut a) = self.audio.take() {
+            // SAFETY: the audio decoder and resampler belong to this decoder; freed once.
             unsafe {
                 (self.api.swr_free)(&mut a.swr);
                 (self.api.avcodec_free_context)(&mut a.dec);
@@ -633,6 +652,8 @@ impl Decoder {
                 }
                 (seek, s.target)
             };
+            // SAFETY: all contexts are this decoder's own and open; `pkt` is unreferenced after
+            // each use (or cloned into `pending`, which owns the clone).
             unsafe {
                 if let Some((t, _)) = seek {
                     self.clear_pending();
@@ -715,8 +736,10 @@ impl Decoder {
     }
 
     /// Queue every picture the decoder has ready.
-    unsafe fn receive_video(&mut self, shared: &Shared, target: (u32, u32)) {
+    fn receive_video(&mut self, shared: &Shared, target: (u32, u32)) {
         let api = self.api;
+        // SAFETY: frames come from our decoder; a GPU frame is copied into `sw` (our own frame)
+        // before scaling, and each frame is unreferenced after use.
         unsafe {
             while (api.avcodec_receive_frame)(self.dec, self.frame) >= 0 {
                 let pts = (*self.frame).best_effort_timestamp;
@@ -760,8 +783,11 @@ impl Decoder {
     }
 
     /// Scale a picture to fit `target` as BGRA (the scaler is kept while the sizes stay).
-    unsafe fn scale(&mut self, f: *const AVFrame, target: (u32, u32)) -> Option<Image> {
+    fn scale(&mut self, f: *const AVFrame, target: (u32, u32)) -> Option<Image> {
         let api = self.api;
+        // SAFETY: `f` is a decoded frame held by the caller (`frame` or `sw`). The scaler reads
+        // its planes with their own strides and writes `dh` rows of `stride` bytes into `pixels`,
+        // allocated for exactly that.
         unsafe {
             let f = &*f;
             let (w, h) = (f.width.max(1) as f64, f.height.max(1) as f64);
@@ -823,9 +849,12 @@ impl Decoder {
     }
 
     /// Resample every decoded block of sound into the device feed.
-    unsafe fn receive_audio(&mut self, shared: &Shared, feed: &Mutex<crate::audio::Feed>) {
+    fn receive_audio(&mut self, shared: &Shared, feed: &Mutex<crate::audio::Feed>) {
         let api = self.api;
         let Some(a) = &self.audio else { return };
+        // SAFETY: frames come from our audio decoder; the resampler writes at most `out_max`
+        // packed stereo f32 frames into `buf`, allocated for `out_max * CHANNELS` floats, and
+        // reads `nb_samples` from the frame's own planes.
         unsafe {
             while (api.avcodec_receive_frame)(a.dec, self.frame) >= 0 {
                 let f = &*self.frame;

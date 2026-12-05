@@ -661,7 +661,7 @@ impl App {
     /// and hairline, so the window's extent stays visible over any background.
     fn render_scene(&mut self) -> Result<()> {
         let clear = self.settings.backdrop == Backdrop::Clear;
-        let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let maximized = crate::win::is_maximized(self.hwnd);
         let g = self.gfx()?;
         // DWM rounds the corners only with a backdrop; in clear mode a photo zoomed edge to edge
         // would otherwise square them.
@@ -1019,14 +1019,7 @@ impl App {
         let g = self.gfx()?;
         g.fade(Layer::Sharp, 0.0, 1.0, CROSS_FADE)?;
         g.commit()?;
-        unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                TIMER_SETTLE,
-                (CROSS_FADE * 1000.0) as u32 + 50,
-                None,
-            );
-        }
+        crate::win::set_timer(self.hwnd, TIMER_SETTLE, (CROSS_FADE * 1000.0) as u32 + 50);
         Ok(())
     }
 
@@ -1118,14 +1111,7 @@ impl App {
         };
         let (bw, bh) = self.screen_box();
         let target = self.hwnd.0 as isize;
-        let wake = move || unsafe {
-            let _ = PostMessageW(
-                Some(HWND(target as *mut _)),
-                WM_APP_VIDEO,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        };
+        let wake = move || crate::win::post(target, WM_APP_VIDEO);
         match lumita_media::player::Player::open(&path, bw, bh, wake) {
             Ok(p) => {
                 if let Some(c) = &mut self.current {
@@ -1374,14 +1360,7 @@ impl App {
         }
         if fade_in {
             self.gfx()?.fade(Layer::Sharp, 0.0, 1.0, CROSS_FADE)?;
-            unsafe {
-                SetTimer(
-                    Some(self.hwnd),
-                    TIMER_SETTLE,
-                    (CROSS_FADE * 1000.0) as u32 + 50,
-                    None,
-                );
-            }
+            crate::win::set_timer(self.hwnd, TIMER_SETTLE, (CROSS_FADE * 1000.0) as u32 + 50);
         }
         if photo_changed || strip_changed {
             self.gfx()?.commit()?;
@@ -1875,9 +1854,7 @@ impl App {
             }
             to @ (videostrip::Scrub::Previous | videostrip::Scrub::Next) => {
                 self.scrub = None;
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+                crate::win::release_capture();
                 self.step(if to == videostrip::Scrub::Next { 1 } else { -1 })
             }
         }
@@ -1941,14 +1918,7 @@ impl App {
             return;
         };
         let target = self.hwnd.0 as isize;
-        let wake = move || unsafe {
-            let _ = PostMessageW(
-                Some(HWND(target as *mut _)),
-                WM_APP_LIBRARY,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        };
+        let wake = move || crate::win::post(target, WM_APP_LIBRARY);
         match lumita_core::library::Library::open(&dir, wake) {
             Ok(l) => {
                 if l.sources().is_empty() {
@@ -2023,9 +1993,7 @@ impl App {
             self.thumbs.insert(tile.path.clone(), t, 256 * 256 * 4, &[]);
         }
         self.anim = Some((from, std::time::Instant::now()));
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None);
-        }
+        crate::win::set_timer(self.hwnd, TIMER_ANIM, 8);
         self.open(&tile.path)
     }
 
@@ -2036,9 +2004,7 @@ impl App {
         }
         if self.lib_refreshed.elapsed() < std::time::Duration::from_millis(500) {
             // Too soon: refresh when the half second is up (the last change is never lost).
-            unsafe {
-                SetTimer(Some(self.hwnd), TIMER_LIBRARY, 500, None);
-            }
+            crate::win::set_timer(self.hwnd, TIMER_LIBRARY, 500);
             return Ok(());
         }
         self.refresh_library();
@@ -2500,7 +2466,7 @@ impl App {
             .as_ref()
             .map(|g| g.size_dip())
             .unwrap_or((0.0, 0.0));
-        let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let maximized = crate::win::is_maximized(self.hwnd);
         chrome::hit_test(x, y, w, h, maximized, &self.interactive_areas())
     }
 }
@@ -2745,24 +2711,20 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             let (x, y) = dip_from_lparam(hwnd, lp, false);
             if app.on_video_strip(y) {
                 app.scrub_start(x);
-                unsafe { SetCapture(hwnd) };
+                crate::win::capture(hwnd);
             } else if app.zoom.is_some() && !app.over_control(x, y) {
                 app.drag = Some((dip_from_lparam(hwnd, lp, false), app.pan));
-                unsafe { SetCapture(hwnd) };
+                crate::win::capture(hwnd);
             }
             done
         }
         WM_LBUTTONUP => {
             if app.scrub.is_some() {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+                crate::win::release_capture();
                 let (x, y) = dip_from_lparam(hwnd, lp, false);
                 app.scrub_end(x, y)?;
             } else if app.drag.take().is_some() {
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
+                crate::win::release_capture();
             } else {
                 let (x, y) = dip_from_lparam(hwnd, lp, false);
                 app.click(x, y)?;
@@ -2774,9 +2736,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             done
         }
         WM_TIMER if wp.0 == TIMER_LIBRARY => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_LIBRARY);
-            }
+            crate::win::kill_timer(hwnd, TIMER_LIBRARY);
             app.lib_refreshed = std::time::Instant::now() - std::time::Duration::from_secs(1);
             app.on_library_changed()?;
             done
@@ -2787,9 +2747,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 .is_some_and(|(_, s)| s.elapsed().as_secs_f32() >= ZOOM_SECS);
             if done_anim {
                 app.anim = None;
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                }
+                crate::win::kill_timer(hwnd, TIMER_ANIM);
             }
             app.render_photo()?;
             app.gfx()?.commit()?;
@@ -2865,7 +2823,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 // Until settings have a UI: F switches frost and clear (saved).
                 VK_F => app.toggle_backdrop()?,
                 VK_R => {
-                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    let shift = crate::win::key_down(VK_SHIFT);
                     app.act(if shift {
                         Action::RotateLeft
                     } else {
@@ -2877,7 +2835,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 VK_L => app.enter_library()?,
                 VK_SPACE => app.toggle_play()?,
                 VK_M => app.toggle_mute()?,
-                VK_Z if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => app.undo_delete()?,
+                VK_Z if crate::win::key_down(VK_CONTROL) => app.undo_delete()?,
                 _ => {}
             }
             done
@@ -2887,9 +2845,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             done
         }
         WM_TIMER if wp.0 == TIMER_SETTLE => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_SETTLE);
-            }
+            crate::win::kill_timer(hwnd, TIMER_SETTLE);
             if let Some(c) = &mut app.current {
                 c.settled = true;
             }

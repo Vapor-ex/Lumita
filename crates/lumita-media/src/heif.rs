@@ -6,6 +6,8 @@
 //! `Lumita.exe`, then in `LUMITA_NATIVE_BIN`, then (development builds) in the repository's
 //! `vcpkg_installed\x64-windows\bin`.
 
+#![deny(clippy::undocumented_unsafe_blocks)] // FFI: every unsafe block states its invariant
+
 use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -34,6 +36,8 @@ impl HeifError {
         } else if self.message.is_null() {
             Err(format!("libheif error {}", self.code))
         } else {
+            // SAFETY: libheif documents `message` as always set to a NUL-terminated static
+            // string (never null), valid for the program's lifetime.
             Err(unsafe { std::ffi::CStr::from_ptr(self.message) }
                 .to_string_lossy()
                 .into_owned())
@@ -54,6 +58,9 @@ macro_rules! api {
         struct Api { $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)* }
         impl Api {
             unsafe fn load(h: HMODULE) -> Option<Self> {
+                // SAFETY: each name resolves to the libheif export of that name, and the
+                // signatures below are libheif 1.x's (Lumita ships the heif.dll they match);
+                // a missing export makes `load` return `None` instead.
                 Some(Self { $($name: unsafe {
                     std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
                         GetProcAddress(h, PCSTR(concat!(stringify!($name), "\0").as_ptr()))?,
@@ -96,7 +103,10 @@ api! {
 }
 
 // SAFETY: plain function pointers into a DLL that stays loaded for the process's lifetime.
+// SAFETY: `Api` holds only function pointers into heif.dll, which stays loaded for the
+// process's lifetime (it is never freed); calling them from any thread is allowed by libheif.
 unsafe impl Send for Api {}
+// SAFETY: as above; the pointers are read-only after loading.
 unsafe impl Sync for Api {}
 
 /// Folders searched for native DLLs (libheif, FFmpeg), in order.
@@ -126,6 +136,8 @@ fn api() -> Option<&'static Api> {
             .into_iter()
             .map(|d| d.join("heif.dll"))
             .find(|p| p.is_file())?;
+        // SAFETY: `dll` is an existing file path; loading it runs its initialisation, which is
+        // the point. The search flags keep its dependencies to its own folder and System32.
         unsafe {
             // Load its dependencies (libde265, Kvazaar, dav1d) from the same folder.
             let h = LoadLibraryExW(
@@ -157,10 +169,15 @@ pub struct HeifFile {
 }
 
 // SAFETY: a libheif context is used by one thread at a time (the decoder that owns it).
+// SAFETY: a libheif context may be used from any thread, just not from two at once; a
+// `HeifFile` is owned by one decoder at a time (`&self` methods are not used concurrently:
+// `HeifFile` is not `Sync`). The file's bytes it reads from (`_data`) move with it.
 unsafe impl Send for HeifFile {}
 
 impl Drop for HeifFile {
     fn drop(&mut self) {
+        // SAFETY: `handle` and `ctx` came from libheif in `open` and are released once, here,
+        // handle first. `_data` (which the context reads without copying) is dropped after this.
         unsafe {
             (self.api.heif_image_handle_release)(self.handle);
             (self.api.heif_context_free)(self.ctx);
@@ -170,6 +187,9 @@ impl Drop for HeifFile {
 
 /// libheif's RGBA → premultiplied BGRA (HEIC photos are opaque, so alpha is usually 255).
 fn to_bgra(api: &Api, img: Ptr) -> Option<Image> {
+    // SAFETY: `img` is a decoded image from `heif_decode_image` (interleaved RGBA, 8 bits). The
+    // plane is null-checked, and every row read is `w * 4` bytes at `y * stride`, inside the
+    // plane libheif allocated for that size; nothing is written.
     unsafe {
         let mut stride = 0usize;
         let plane = (api.heif_image_get_plane_readonly2)(img, CHANNEL_INTERLEAVED, &mut stride);
@@ -198,6 +218,7 @@ fn to_bgra(api: &Api, img: Ptr) -> Option<Image> {
 }
 
 fn image_size(api: &Api, img: Ptr) -> Option<(u32, u32)> {
+    // SAFETY: `img` is a valid decoded image; these getters only read its header.
     let (w, h) = unsafe {
         (
             (api.heif_image_get_primary_width)(img),
@@ -211,6 +232,9 @@ impl HeifFile {
     pub fn open(path: &Path) -> Result<Self, String> {
         let api = api().ok_or("HEIC support (heif.dll) is not installed")?;
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        // SAFETY: the context reads `data` without copying, so `data` moves into the returned
+        // `HeifFile` (its heap buffer does not move) and lives as long as the context. On every
+        // error path the context is freed before returning.
         unsafe {
             let ctx = (api.heif_context_alloc)();
             let fail = |e: String| {
@@ -240,6 +264,7 @@ impl HeifFile {
 
     /// Size as displayed (libheif applies the file's rotation and mirroring).
     pub fn size(&self) -> (u32, u32) {
+        // SAFETY: `self.handle` is valid for `self`'s lifetime; the getters only read it.
         unsafe {
             (
                 (self.api.heif_image_handle_get_width)(self.handle).max(0) as u32,
@@ -249,6 +274,8 @@ impl HeifFile {
     }
 
     fn decode_handle(&self, handle: Ptr) -> Result<Image, String> {
+        // SAFETY: `handle` belongs to this file's context (the primary image or one of its
+        // thumbnails). The decoded image is converted, then released exactly once.
         unsafe {
             let mut img = std::ptr::null_mut();
             (self.api.heif_decode_image)(
@@ -272,6 +299,8 @@ impl HeifFile {
 
     /// The embedded thumbnail (iPhone: about 320 px), if the file has one.
     pub fn thumbnail(&self) -> Option<Image> {
+        // SAFETY: at most one thumbnail ID is written into `id` (count 1); the thumbnail handle
+        // is released after decoding.
         unsafe {
             if (self.api.heif_image_handle_get_number_of_thumbnails)(self.handle) < 1 {
                 return None;
@@ -290,6 +319,8 @@ impl HeifFile {
 
     /// The EXIF block as a TIFF structure (without HEIF's 4-byte offset prefix), if any.
     pub fn exif(&self) -> Option<Vec<u8>> {
+        // SAFETY: at most one block ID is written into `id`; the block is copied into a buffer
+        // of exactly the size libheif reports for it.
         unsafe {
             let mut id = 0u32;
             let n = (self.api.heif_image_handle_get_list_of_metadata_block_IDs)(
@@ -314,6 +345,7 @@ impl HeifFile {
 
     /// The embedded ICC profile (iPhone: Display P3), if any.
     pub fn icc_profile(&self) -> Option<Vec<u8>> {
+        // SAFETY: the profile is copied into a buffer of exactly the size libheif reports.
         unsafe {
             let n = (self.api.heif_image_handle_get_raw_color_profile_size)(self.handle);
             if n == 0 {
@@ -332,6 +364,10 @@ impl HeifFile {
 pub fn encode_rgb(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
     let api = api().ok_or("heif.dll not found")?;
     let c_path = std::ffi::CString::new(path.to_str().ok_or("path")?).map_err(|e| e.to_string())?;
+    // SAFETY: the image's plane is allocated by libheif for `width × height` RGB with a stride
+    // of at least `width * 3`; each row copied is `width * 3` bytes, sliced from `rgb` with
+    // bounds checks (a short buffer panics, it is never over-read). The encoder, image and
+    // context are released on every path that returns.
     unsafe {
         let ctx = (api.heif_context_alloc)();
         let mut img = std::ptr::null_mut();

@@ -2,6 +2,8 @@
 //! 32-bit float stereo at the device's rate (Windows converts as needed). The samples written so
 //! far, minus what is still queued in the device, give the audio clock that drives A/V sync.
 
+#![deny(clippy::undocumented_unsafe_blocks)] // FFI: every unsafe block states its invariant
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -84,6 +86,8 @@ struct Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        // SAFETY: the audio client and the event handle are owned by `Device`; the handle is
+        // closed once.
         unsafe {
             let _ = self.client.Stop();
             let _ = CloseHandle(self.event);
@@ -92,6 +96,8 @@ impl Drop for Device {
 }
 
 fn open_device() -> windows::core::Result<(Device, u32)> {
+    // SAFETY: plain WASAPI setup on this thread (COM initialised first). The mix format is
+    // read, then freed with `CoTaskMemFree` as the API requires.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -167,6 +173,9 @@ impl AudioOut {
 fn run(dev: &Device, feed: &Mutex<Feed>, quit: &AtomicBool) {
     let mut started = false;
     while !quit.load(Ordering::Acquire) {
+        // SAFETY: `GetBuffer(room)` returns space for `room` frames of the format set in
+        // `open_device` (2 × f32 = 8 bytes each), so the slice of `room * CHANNELS` f32 covers
+        // exactly that space; it is released with `ReleaseBuffer(room)` before the next call.
         unsafe {
             // Woken every device period (about 10 ms) once started; poll gently before.
             if started {
