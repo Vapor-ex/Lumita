@@ -3,6 +3,9 @@
 pub mod audio;
 pub mod color;
 pub mod decode;
+pub mod edit;
+pub mod exif;
+pub mod export;
 pub mod ffmpeg;
 pub mod heif;
 mod heif_rotate;

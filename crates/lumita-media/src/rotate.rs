@@ -232,7 +232,7 @@ pub fn add_jpeg_orientation(bytes: &[u8], o: Orientation) -> Option<Vec<u8>> {
 }
 
 /// Write `bytes` to a temporary file next to `path` and swap it in atomically.
-fn replace_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
     use windows::core::{HSTRING, PCWSTR};
     let name = path.file_name().unwrap_or_default().to_string_lossy();

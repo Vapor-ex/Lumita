@@ -503,24 +503,74 @@ impl Codec {
         }
     }
 
-    /// Encode as JPEG in memory at WIC's default quality (0.9): library thumbnails, fast to
-    /// decode and small.
+    /// Encode as JPEG in memory for library thumbnails: quality 0.85 keeps them crisp at about a
+    /// third less space than 0.9, and they decode fast.
     pub fn encode_jpeg(&self, img: &Image) -> Result<Vec<u8>> {
+        self.encode(img, false, 0.85, None)
+    }
+
+    /// The whole photo upright, in its own color space (not converted for the display): what an
+    /// edit is saved from.
+    pub fn decode_original(&self, p: &Photo) -> Result<Image> {
+        let img = self.to_image(&self.source(p)?)?;
+        if p.orientation == Orientation::Normal {
+            return Ok(img);
+        }
+        unsafe {
+            let r = self.f.CreateBitmapFlipRotator()?;
+            r.Initialize(&self.bitmap(&img)?, transform_options(p.orientation))?;
+            self.to_image(&r.cast()?)
+        }
+    }
+
+    /// The photo's embedded ICC profile, if it has one (to carry into an edited copy).
+    pub fn profile_bytes(&self, p: &Photo) -> Option<Vec<u8>> {
+        let c = p.profile.as_ref()?;
+        unsafe {
+            if c.GetType().ok()? != WICColorContextProfile {
+                return None;
+            }
+            // The binding cannot ask for the size with a null buffer: grow until it fits.
+            let mut len = 64 * 1024;
+            while len <= 16 * 1024 * 1024 {
+                let mut buf = vec![0u8; len];
+                let mut n = 0u32;
+                if c.GetProfileBytes(&mut buf, &mut n).is_ok() && n as usize <= len {
+                    buf.truncate(n as usize);
+                    return Some(buf);
+                }
+                len = (n as usize).max(len * 2);
+            }
+            None
+        }
+    }
+
+    /// Encode as JPEG (`quality` 0..1) or PNG in memory. A PNG carries `icc` as its profile (a
+    /// JPEG's metadata is added afterwards, see [`crate::exif`]).
+    pub fn encode(
+        &self,
+        img: &Image,
+        png: bool,
+        quality: f32,
+        icc: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
         use windows::Win32::System::Com::{STATFLAG_NONAME, STREAM_SEEK_SET};
         use windows::Win32::UI::Shell::SHCreateMemStream;
         unsafe {
             let mem = SHCreateMemStream(None).ok_or(windows::Win32::Foundation::E_OUTOFMEMORY)?;
-            let enc = self
-                .f
-                .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+            let container = if png {
+                GUID_ContainerFormatPng
+            } else {
+                GUID_ContainerFormatJpeg
+            };
+            let enc = self.f.CreateEncoder(&container, std::ptr::null())?;
             enc.Initialize(&mem, WICBitmapEncoderNoCache)?;
             let mut frame = None;
             let mut props: Option<IPropertyBag2> = None;
             enc.CreateNewFrame(&mut frame, &mut props)?;
             let frame = frame.ok_or(windows::Win32::Foundation::E_FAIL)?;
-            if let Some(bag) = &props {
-                // Thumbnails: 0.85 keeps them crisp at about a third less space than 0.9.
+            if let (Some(bag), false) = (&props, png) {
                 let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
                 // The type must be declared (VT_R4): left empty, the encoder reads the quality
                 // as almost zero and the thumbnails come out banded.
@@ -530,11 +580,15 @@ impl Codec {
                     pstrName: windows::core::PWSTR(name.as_mut_ptr()),
                     ..Default::default()
                 };
-                let value = windows::Win32::System::Variant::VARIANT::from(0.85f32);
+                let value = windows::Win32::System::Variant::VARIANT::from(quality.clamp(0.0, 1.0));
                 let _ = bag.Write(1, &opt, &value);
             }
             frame.Initialize(props.as_ref())?;
             frame.SetSize(img.width, img.height)?;
+            if let (true, Some(icc)) = (png, icc) {
+                let ctx = color::from_bytes(&self.f, icc)?;
+                frame.SetColorContexts(&[Some(ctx)])?;
+            }
             let src = self.f.CreateBitmapFromMemory(
                 img.width,
                 img.height,
@@ -542,7 +596,12 @@ impl Codec {
                 img.stride,
                 &img.pixels,
             )?;
-            let mut pf = GUID_WICPixelFormat24bppBGR;
+            // Photos are opaque; a PNG keeps its transparency.
+            let mut pf = if png {
+                GUID_WICPixelFormat32bppBGRA
+            } else {
+                GUID_WICPixelFormat24bppBGR
+            };
             frame.SetPixelFormat(&mut pf)?;
             let conv = self.f.CreateFormatConverter()?;
             conv.Initialize(
