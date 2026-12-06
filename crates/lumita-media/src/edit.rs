@@ -172,7 +172,7 @@ impl Default for Edit {
 impl Edit {
     /// Nothing changed: Save has nothing to do.
     pub fn is_identity(&self) -> bool {
-        self.turns % 4 == 0
+        self.turns.is_multiple_of(4)
             && !self.mirror
             && self.angle.abs() < 0.01
             && self.crop.is_full()

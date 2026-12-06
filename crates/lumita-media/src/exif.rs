@@ -121,7 +121,7 @@ pub fn into_jpeg(jpeg: &[u8], m: &Carried) -> Option<Vec<u8>> {
         if len < 2 || i + 2 + len > jpeg.len() {
             return None;
         }
-        if !matches!(marker, 0xE0 | 0xE1 | 0xE2) {
+        if !matches!(marker, 0xE0..=0xE2) {
             out.extend_from_slice(&jpeg[i..i + 2 + len]);
         }
         i += 2 + len;
@@ -176,7 +176,10 @@ const TYPE_LONG: u16 = 4;
 
 /// The entries of the IFD at `at`: (entry offset, tag, type), and the offset of its
 /// next-IFD link.
-fn entries(b: &[u8], o: Order, at: usize) -> Option<(Vec<(usize, u16, u16)>, usize)> {
+/// One IFD entry: (its offset, tag, type).
+type Entry = (usize, u16, u16);
+
+fn entries(b: &[u8], o: Order, at: usize) -> Option<(Vec<Entry>, usize)> {
     let n = usize::from(o.u16(b, at)?);
     let mut out = Vec::with_capacity(n);
     for k in 0..n {
