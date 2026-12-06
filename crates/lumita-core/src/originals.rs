@@ -124,6 +124,12 @@ impl Originals {
     }
 }
 
+/// Save an edit in place (`bytes`, the whole new file), keeping the original first.
+pub fn save_in_place(originals: &Originals, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    originals.keep(path)?;
+    lumita_media::export::replace(path, bytes)
+}
+
 /// Rotate a photo losslessly by `quarter_turns` clockwise, keeping its original first.
 pub fn rotate(
     originals: &Originals,

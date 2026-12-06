@@ -174,11 +174,10 @@ impl Order {
 const TYPE_SHORT: u16 = 3;
 const TYPE_LONG: u16 = 4;
 
-/// The entries of the IFD at `at`: (entry offset, tag, type), and the offset of its
-/// next-IFD link.
 /// One IFD entry: (its offset, tag, type).
 type Entry = (usize, u16, u16);
 
+/// The entries of the IFD at `at`, and the offset of its next-IFD link.
 fn entries(b: &[u8], o: Order, at: usize) -> Option<(Vec<Entry>, usize)> {
     let n = usize::from(o.u16(b, at)?);
     let mut out = Vec::with_capacity(n);
