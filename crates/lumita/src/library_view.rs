@@ -1,13 +1,14 @@
-//! Library mode (design §2, §8; 0.2 basic form): a frosted side panel (All photos, Videos,
-//! Favorites, Folders; drawn like the rest of the viewer, decision 34) and a grid of square
-//! tiles, oldest at the top and opening at the newest. Tiles show their average color until the
-//! thumbnail arrives; a month pill floats at the top while scrolling. The first launch shows a
-//! card to choose photo folders.
+//! Library mode (design §2, §8): a frosted side panel (Years, Months, All photos, Videos,
+//! Favorites, Albums, Folders; drawn like the rest of the viewer, decision 34) and the content:
+//! a grid of square tiles (oldest at the top, opening at the newest), or year and month cards.
+//! Tiles show their average color until the thumbnail arrives; a month pill floats at the top
+//! while scrolling. The first launch shows a card to choose photo folders.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use lumita_core::library::{Collection, Kind, Progress, Tile};
+use lumita_core::library::{Album, Collection, Kind, Progress, Tile};
 use lumita_render::gfx::{Color, GpuPhoto, Rect, color, rect};
 
 /// Side panel and grid geometry (DIP).
@@ -15,15 +16,33 @@ pub const PANEL_W: f32 = 220.0;
 const PANEL_X: f32 = 12.0;
 const TOP: f32 = 52.0;
 const GAP: f32 = 2.0;
+/// Space between year and month cards.
+const CARD_GAP: f32 = 12.0;
 const ROW_H: f32 = 32.0;
+/// Rows of the panel that never scroll (Years … Favorites).
+const FIXED_ROWS: usize = 5;
 pub const MIN_COLUMNS: usize = 3;
 pub const MAX_COLUMNS: usize = 10;
+
+/// What the content shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Tiles of the current collection.
+    Grid,
+    /// One card per year.
+    Years,
+    /// One card per month.
+    Months,
+}
 
 /// What a click in library mode lands on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Tile(usize),
+    Card(usize),
+    Mode(Mode),
     Collection(Collection),
+    NewAlbum,
     Sources,
     Picker(PickerHit),
 }
@@ -33,6 +52,50 @@ pub enum PickerHit {
     Toggle(usize),
     Add,
     Start,
+}
+
+/// A year or a month: its photos are `tiles[first..end]`, `hero` the one shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub label: String,
+    pub count: usize,
+    pub first: usize,
+    pub hero: usize,
+    pub year: i64,
+    pub month: u32,
+}
+
+/// Year or month cards for tiles in date order. The hero is a favorite-free, stable choice: the
+/// photo in the middle of the period (design §8.4: until photos are scored).
+pub fn cards(tiles: &[Tile], by_month: bool, label: impl Fn(i64, i64, u32) -> String) -> Vec<Card> {
+    let mut out: Vec<Card> = Vec::new();
+    let mut start = 0;
+    let key = |t: &Tile| {
+        let (y, m, ..) = lumita_core::library::civil(t.taken);
+        (y, if by_month { m } else { 0 })
+    };
+    for i in 0..=tiles.len() {
+        let boundary = i == tiles.len() || (i > start && key(&tiles[i]) != key(&tiles[start]));
+        if boundary && i > start {
+            let (y, m) = key(&tiles[start]);
+            let count = i - start;
+            // Prefer a photo over a video for the hero.
+            let mid = start + count / 2;
+            let hero = (start..i)
+                .min_by_key(|&k| (tiles[k].kind == Kind::Video, k.abs_diff(mid)))
+                .unwrap_or(mid);
+            out.push(Card {
+                label: label(tiles[start].taken, y, m),
+                count,
+                first: start,
+                hero,
+                year: y,
+                month: m,
+            });
+            start = i;
+        }
+    }
+    out
 }
 
 /// The first-launch card: candidate folders, checked or not.
@@ -84,34 +147,72 @@ fn same(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
-/// A side panel row: label, count, what it opens, indent.
-pub type PanelRow = (String, Option<u64>, Hit, f32);
+/// A side panel row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelRow {
+    pub label: String,
+    pub count: Option<u64>,
+    /// What it opens; `None` for a section heading.
+    pub hit: Option<Hit>,
+    pub indent: f32,
+}
+
+impl PanelRow {
+    fn item(label: &str, hit: Hit) -> Self {
+        Self {
+            label: label.to_string(),
+            count: None,
+            hit: Some(hit),
+            indent: 0.0,
+        }
+    }
+
+    fn heading(label: &str) -> Self {
+        Self {
+            label: label.to_string(),
+            count: None,
+            hit: None,
+            indent: 0.0,
+        }
+    }
+}
 
 pub struct LibraryView {
+    pub mode: Mode,
     pub collection: Collection,
     pub tiles: Vec<Tile>,
+    /// Year or month cards (in those modes), over `tiles` (all photos).
+    pub cards: Vec<Card>,
     /// Folders with photos, and the source each belongs to (for display names).
     pub folders: Vec<(PathBuf, u64)>,
     pub sources: Vec<PathBuf>,
+    pub albums: Vec<Album>,
     pub columns: usize,
-    /// Scroll offset of the grid (DIP from the top of the content).
+    /// Scroll offset of the content (DIP from the top of the content).
     pub scroll: f32,
-    /// Keep the grid at the newest photo until the user scrolls.
+    /// Keep the content at the newest photo until the user scrolls.
     pub at_end: bool,
-    /// Scroll offset of the side panel's folder list.
+    /// Scroll offset of the side panel's album and folder list.
     pub panel_scroll: f32,
     pub last_scroll: Option<Instant>,
     pub progress: Progress,
     pub picker: Option<Picker>,
+    /// Selected tiles (asset ids), for actions on several photos at once.
+    pub selected: HashSet<i64>,
+    /// Where a Shift+click range starts.
+    pub anchor: Option<usize>,
 }
 
 impl LibraryView {
     pub fn new(collection: Collection) -> Self {
         Self {
+            mode: Mode::Grid,
             collection,
             tiles: Vec::new(),
+            cards: Vec::new(),
             folders: Vec::new(),
             sources: Vec::new(),
+            albums: Vec::new(),
             columns: 5,
             scroll: 0.0,
             at_end: true,
@@ -119,6 +220,8 @@ impl LibraryView {
             last_scroll: None,
             progress: Progress::default(),
             picker: None,
+            selected: HashSet::new(),
+            anchor: None,
         }
     }
 
@@ -132,16 +235,58 @@ impl LibraryView {
         )
     }
 
+    /// The collection the tiles come from: all photos for the year and month cards.
+    pub fn source_collection(&self) -> Collection {
+        match self.mode {
+            Mode::Grid => self.collection.clone(),
+            Mode::Years | Mode::Months => Collection::All,
+        }
+    }
+
+    fn gap(&self) -> f32 {
+        if self.mode == Mode::Grid {
+            GAP
+        } else {
+            CARD_GAP
+        }
+    }
+
+    /// Columns across for the content width.
+    fn cols(&self, area: &Rect) -> usize {
+        let w = area.right - area.left;
+        match self.mode {
+            Mode::Grid => self.columns.max(1),
+            Mode::Years => ((w / 440.0).round() as usize).clamp(1, 4),
+            Mode::Months => ((w / 250.0).round() as usize).clamp(2, 6),
+        }
+    }
+
+    /// One cell's width and height.
+    fn cell(&self, area: &Rect) -> (f32, f32) {
+        let cols = self.cols(area) as f32;
+        let w = ((area.right - area.left - self.gap() * (cols - 1.0)) / cols).max(24.0);
+        match self.mode {
+            Mode::Years => (w, w * 0.62),
+            _ => (w, w),
+        }
+    }
+
+    fn count(&self) -> usize {
+        match self.mode {
+            Mode::Grid => self.tiles.len(),
+            _ => self.cards.len(),
+        }
+    }
+
     /// Tile size for the grid width (square tiles, `columns` across).
     pub fn tile_size(&self, area: &Rect) -> f32 {
-        let cols = self.columns as f32;
-        ((area.right - area.left - GAP * (cols - 1.0)) / cols).max(24.0)
+        self.cell(area).0
     }
 
     fn content_height(&self, area: &Rect) -> f32 {
-        let s = self.tile_size(area);
-        let rows = self.tiles.len().div_ceil(self.columns.max(1)) as f32;
-        TOP + rows * (s + GAP) + 24.0
+        let (_, h) = self.cell(area);
+        let rows = self.count().div_ceil(self.cols(area)) as f32;
+        TOP + rows * (h + self.gap()) + 24.0
     }
 
     pub fn max_scroll(&self, area: &Rect) -> f32 {
@@ -167,6 +312,9 @@ impl LibraryView {
 
     /// Change the number of columns, keeping the tile at the middle of the view in place.
     pub fn zoom(&mut self, more_columns: bool, area: &Rect) {
+        if self.mode != Mode::Grid {
+            return;
+        }
         let old = self.columns;
         let new = if more_columns {
             old + 1
@@ -189,15 +337,15 @@ impl LibraryView {
         self.at_end = self.scroll >= max - 1.0;
     }
 
-    /// Visible tiles with their rectangles; `margin` rows beyond the view are included (for
-    /// loading thumbnails ahead).
+    /// Visible cells (tiles, or cards) with their rectangles; `margin` rows beyond the view are
+    /// included (for loading thumbnails ahead).
     pub fn visible(&self, area: &Rect, margin: usize) -> Vec<(usize, Rect)> {
-        let s = self.tile_size(area);
-        let step = s + GAP;
-        let cols = self.columns.max(1);
+        let (_, h) = self.cell(area);
+        let gap = self.gap();
+        let cols = self.cols(area);
         let first_row =
-            (((self.scroll - TOP) / step).floor().max(0.0) as usize).saturating_sub(margin);
-        let last_row = ((self.scroll + area.bottom - area.top - TOP) / step)
+            (((self.scroll - TOP) / (h + gap)).floor().max(0.0) as usize).saturating_sub(margin);
+        let last_row = ((self.scroll + area.bottom - area.top - TOP) / (h + gap))
             .ceil()
             .max(0.0) as usize
             + margin;
@@ -205,29 +353,27 @@ impl LibraryView {
         for row in first_row..=last_row {
             for col in 0..cols {
                 let i = row * cols + col;
-                if i >= self.tiles.len() {
+                if i >= self.count() {
                     return out;
                 }
-                let x = area.left + col as f32 * step;
-                let y = area.top + TOP + row as f32 * step - self.scroll;
-                out.push((i, rect(x, y, x + s, y + s)));
+                out.push((i, self.tile_rect(i, area)));
             }
         }
         out
     }
 
-    /// Where the tile at `i` is drawn now (for the zoom into the viewer).
+    /// Where cell `i` is drawn now.
     pub fn tile_rect(&self, i: usize, area: &Rect) -> Rect {
-        let s = self.tile_size(area);
-        let step = s + GAP;
-        let cols = self.columns.max(1);
+        let (w, h) = self.cell(area);
+        let gap = self.gap();
+        let cols = self.cols(area);
         let (row, col) = (i / cols, i % cols);
-        let x = area.left + col as f32 * step;
-        let y = area.top + TOP + row as f32 * step - self.scroll;
-        rect(x, y, x + s, y + s)
+        let x = area.left + col as f32 * (w + gap);
+        let y = area.top + TOP + row as f32 * (h + gap) - self.scroll;
+        rect(x, y, x + w, y + h)
     }
 
-    /// Scroll so that tile `i` is in view (back from the viewer).
+    /// Scroll so that cell `i` is in view (back from the viewer).
     pub fn reveal(&mut self, i: usize, area: &Rect) {
         let r = self.tile_rect(i, area);
         let h = area.bottom - area.top;
@@ -239,28 +385,69 @@ impl LibraryView {
         self.at_end = self.scroll >= max - 1.0;
     }
 
-    /// The side panel's rows: (label, count, what it opens, indent).
+    /// Scroll so that cell `i`'s row is at the top.
+    pub fn scroll_to_top(&mut self, i: usize, area: &Rect) {
+        let r = self.tile_rect(i, area);
+        self.scroll += r.top - (area.top + TOP);
+        let max = self.max_scroll(area);
+        self.scroll = self.scroll.clamp(0.0, max);
+        self.at_end = self.scroll >= max - 1.0;
+    }
+
+    /// Click on tile `i` with Ctrl (toggle) or Shift (range from the last one).
+    pub fn select(&mut self, i: usize, range: bool) {
+        let Some(id) = self.tiles.get(i).map(|t| t.id) else {
+            return;
+        };
+        match (range, self.anchor) {
+            (true, Some(a)) => {
+                let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
+                for t in &self.tiles[lo..=hi.min(self.tiles.len() - 1)] {
+                    self.selected.insert(t.id);
+                }
+            }
+            _ => {
+                if !self.selected.remove(&id) {
+                    self.selected.insert(id);
+                }
+                self.anchor = Some(i);
+            }
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
+    /// The selected tiles, in grid order.
+    pub fn selection(&self) -> Vec<&Tile> {
+        self.tiles
+            .iter()
+            .filter(|t| self.selected.contains(&t.id))
+            .collect()
+    }
+
+    /// The side panel's rows: the fixed views first, then albums and folders (which scroll).
     pub fn panel_rows(&self) -> Vec<PanelRow> {
         let mut rows = vec![
-            (
-                "All photos".to_string(),
-                None,
-                Hit::Collection(Collection::All),
-                0.0,
-            ),
-            (
-                "Videos".to_string(),
-                None,
-                Hit::Collection(Collection::Videos),
-                0.0,
-            ),
-            (
-                "Favorites".to_string(),
-                None,
-                Hit::Collection(Collection::Favorites),
-                0.0,
-            ),
+            PanelRow::item("Years", Hit::Mode(Mode::Years)),
+            PanelRow::item("Months", Hit::Mode(Mode::Months)),
+            PanelRow::item("All photos", Hit::Collection(Collection::All)),
+            PanelRow::item("Videos", Hit::Collection(Collection::Videos)),
+            PanelRow::item("Favorites", Hit::Collection(Collection::Favorites)),
+            PanelRow::heading("Albums"),
         ];
+        for a in &self.albums {
+            rows.push(PanelRow {
+                label: a.name.clone(),
+                count: Some(a.count),
+                hit: Some(Hit::Collection(Collection::Album(a.id))),
+                indent: 0.0,
+            });
+        }
+        rows.push(PanelRow::item("New album…", Hit::NewAlbum));
+        rows.push(PanelRow::heading("Folders"));
         for (folder, count) in &self.folders {
             let source = self.sources.iter().find(|s| folder.starts_with(s));
             let (name, depth) = match source {
@@ -282,12 +469,12 @@ impl LibraryView {
                 }
                 None => (folder.display().to_string(), 0),
             };
-            rows.push((
-                name,
-                Some(*count),
-                Hit::Collection(Collection::Folder(folder.clone())),
-                depth as f32 * 12.0,
-            ));
+            rows.push(PanelRow {
+                label: name,
+                count: Some(*count),
+                hit: Some(Hit::Collection(Collection::Folder(folder.clone()))),
+                indent: depth as f32 * 12.0,
+            });
         }
         rows
     }
@@ -296,21 +483,34 @@ impl LibraryView {
         rect(PANEL_X, TOP, PANEL_X + PANEL_W, h - 12.0)
     }
 
-    /// Rows of the panel with their rectangles (the folder list scrolls).
+    /// Whether a row is the view on screen.
+    fn is_current(&self, hit: &Option<Hit>) -> bool {
+        match (hit, self.mode) {
+            (Some(Hit::Mode(m)), mode) => *m == mode,
+            (Some(Hit::Collection(c)), Mode::Grid) => *c == self.collection,
+            _ => false,
+        }
+    }
+
+    /// Rows of the panel with their rectangles (albums and folders scroll).
     pub fn panel_layout(&self, h: f32) -> Vec<(Rect, PanelRow, bool)> {
         let p = Self::panel_rect(h);
         let mut out = Vec::new();
         let mut y = p.top + 12.0;
-        let rows = self.panel_rows();
+        let list_top = p.top + 12.0 + FIXED_ROWS as f32 * ROW_H + 8.0;
         let list_bottom = p.bottom - 64.0;
-        for (k, row) in rows.into_iter().enumerate() {
-            let header_gap = if k == 3 { 30.0 } else { 0.0 };
-            y += header_gap;
-            let yy = if k >= 3 { y - self.panel_scroll } else { y };
+        for (k, row) in self.panel_rows().into_iter().enumerate() {
+            if k == FIXED_ROWS {
+                y += 8.0;
+            }
+            let yy = if k >= FIXED_ROWS {
+                y - self.panel_scroll
+            } else {
+                y
+            };
             let r = rect(p.left + 8.0, yy, p.right - 8.0, yy + ROW_H);
-            let shown =
-                k < 3 || (r.top >= p.top + 12.0 + 3.0 * ROW_H + 30.0 && r.bottom <= list_bottom);
-            let selected = row.2 == Hit::Collection(self.collection.clone());
+            let shown = k < FIXED_ROWS || (r.top >= list_top && r.bottom <= list_bottom);
+            let selected = self.is_current(&row.hit);
             if shown {
                 out.push((r, row, selected));
             }
@@ -355,13 +555,19 @@ impl LibraryView {
                 .panel_layout(h)
                 .into_iter()
                 .find(|(r, ..)| inside(r))
-                .map(|(_, row, _)| row.2);
+                .and_then(|(_, row, _)| row.hit);
         }
         let area = Self::grid_area(w, h);
-        self.visible(&area, 0)
+        let cell = self
+            .visible(&area, 0)
             .into_iter()
             .find(|(_, r)| inside(r))
-            .map(|(i, _)| Hit::Tile(i))
+            .map(|(i, _)| i)?;
+        Some(if self.mode == Mode::Grid {
+            Hit::Tile(cell)
+        } else {
+            Hit::Card(cell)
+        })
     }
 }
 
@@ -464,8 +670,14 @@ pub fn is_video(t: &Tile) -> bool {
     t.kind == Kind::Video
 }
 
-/// Thumbnails drawn in the grid, by asset id.
-pub type Thumbs = lumita_render::filmstrip::Budget<i64, GpuPhoto>;
+/// The key a grid thumbnail is kept under: the asset and where its thumbnail is, so a photo
+/// edited (and indexed again) never shows its old thumbnail.
+pub fn thumb_key(t: &Tile) -> Option<(i64, u64)> {
+    t.thumb.map(|(_, offset, _)| (t.id, offset))
+}
+
+/// Thumbnails drawn in the grid, by [`thumb_key`].
+pub type Thumbs = lumita_render::filmstrip::Budget<(i64, u64), GpuPhoto>;
 
 #[cfg(test)]
 mod tests {
@@ -526,5 +738,138 @@ mod tests {
                 PathBuf::from(r"D:\Camera")
             ]
         );
+    }
+
+    /// Seconds for a local date (noon).
+    fn at(y: i64, m: u32, d: u32) -> i64 {
+        // Days from 1970 by counting: good enough for test dates after 2000.
+        let mut days = 0i64;
+        for yy in 1970..y {
+            days += if (yy % 4 == 0 && yy % 100 != 0) || yy % 400 == 0 {
+                366
+            } else {
+                365
+            };
+        }
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let len = [
+            31,
+            if leap { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        days += len[..(m - 1) as usize].iter().sum::<i64>() + i64::from(d) - 1;
+        days * 86_400 + 12 * 3600
+    }
+
+    #[test]
+    fn years_and_months_group_in_order() {
+        let dates = [
+            (2023, 12, 31),
+            (2024, 1, 1),
+            (2024, 1, 15),
+            (2024, 1, 20),
+            (2024, 3, 2),
+        ];
+        let tiles: Vec<Tile> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, &(y, m, d))| Tile {
+                taken: at(y, m, d),
+                ..tile(i as i64)
+            })
+            .collect();
+        let label = |_, y: i64, m: u32| format!("{y}-{m}");
+        let years = cards(&tiles, false, label);
+        assert_eq!(
+            years
+                .iter()
+                .map(|c| (c.year, c.count, c.first))
+                .collect::<Vec<_>>(),
+            [(2023, 1, 0), (2024, 4, 1)]
+        );
+        assert_eq!(years[1].hero, 3, "the middle of the year");
+        let months = cards(&tiles, true, label);
+        assert_eq!(
+            months.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(),
+            ["2023-12", "2024-1", "2024-3"]
+        );
+        assert_eq!(months[1].count, 3);
+        assert!(cards(&[], true, label).is_empty());
+    }
+
+    #[test]
+    fn cards_lay_out_in_columns_and_hit() {
+        let mut v = LibraryView::new(Collection::All);
+        v.mode = Mode::Months;
+        v.tiles = (0..40).map(tile).collect();
+        v.cards = (0..30)
+            .map(|i| Card {
+                label: String::new(),
+                count: 1,
+                first: i,
+                hero: i,
+                year: 2024,
+                month: 1,
+            })
+            .collect();
+        let (w, h) = (1400.0, 900.0);
+        let area = LibraryView::grid_area(w, h);
+        v.at_end = false;
+        v.clamp(&area);
+        let r = v.tile_rect(0, &area);
+        assert_eq!(
+            v.hit((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0, w, h),
+            Some(Hit::Card(0))
+        );
+        v.scroll_to_top(12, &area);
+        assert!(v.visible(&area, 0).iter().any(|(i, _)| *i == 12));
+    }
+
+    #[test]
+    fn selection_toggles_and_ranges() {
+        let mut v = LibraryView::new(Collection::All);
+        v.tiles = (0..10).map(tile).collect();
+        v.select(2, false);
+        v.select(5, true);
+        assert_eq!(
+            v.selection().iter().map(|t| t.id).collect::<Vec<_>>(),
+            [2, 3, 4, 5]
+        );
+        v.select(3, false);
+        assert_eq!(v.selected.len(), 3);
+        v.clear_selection();
+        assert!(v.selection().is_empty());
+    }
+
+    #[test]
+    fn panel_lists_views_albums_and_folders() {
+        let mut v = LibraryView::new(Collection::All);
+        v.albums = vec![Album {
+            id: 7,
+            name: "Trip".into(),
+            count: 3,
+        }];
+        let rows = v.panel_rows();
+        assert_eq!(rows[0].hit, Some(Hit::Mode(Mode::Years)));
+        assert!(
+            rows.iter()
+                .any(|r| r.hit == Some(Hit::Collection(Collection::Album(7))))
+        );
+        assert!(rows.iter().any(|r| r.hit == Some(Hit::NewAlbum)));
+        let l = v.panel_layout(900.0);
+        assert!(l.iter().any(|(_, r, sel)| r.label == "All photos" && *sel));
+        v.mode = Mode::Years;
+        let l = v.panel_layout(900.0);
+        assert!(l.iter().any(|(_, r, sel)| r.label == "Years" && *sel));
+        assert!(!l.iter().any(|(_, r, sel)| r.label == "All photos" && *sel));
     }
 }

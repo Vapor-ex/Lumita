@@ -37,8 +37,40 @@ const WM_APP_SORTED: u32 = WM_APP + 2;
 const WM_APP_VIDEO: u32 = WM_APP + 3;
 /// Posted by the library when the grid should refresh (scan or index progress).
 const WM_APP_LIBRARY: u32 = WM_APP + 4;
+/// Posted when an edit has been saved (or failed to).
+const WM_APP_SAVED: u32 = WM_APP + 5;
 /// Drives the zoom between a grid tile and the viewer.
 const TIMER_ANIM: usize = 3;
+/// The slideshow's next photo.
+const TIMER_SLIDE: usize = 5;
+const SLIDE_MS: u32 = 3500;
+
+/// Commands of the More menu and the library's right-click menu.
+const CMD_COPY: u32 = 1;
+const CMD_DUPLICATE: u32 = 2;
+const CMD_COPY_TO: u32 = 3;
+const CMD_SHARE: u32 = 4;
+const CMD_WALLPAPER: u32 = 5;
+const CMD_LOCK_SCREEN: u32 = 6;
+const CMD_PRINT: u32 = 7;
+const CMD_SLIDESHOW: u32 = 8;
+const CMD_SHOW_IN_FOLDER: u32 = 9;
+const CMD_REVERT: u32 = 10;
+const CMD_EDIT: u32 = 11;
+const CMD_OPEN: u32 = 12;
+const CMD_FAVORITE: u32 = 13;
+const CMD_UNFAVORITE: u32 = 14;
+const CMD_DELETE: u32 = 15;
+const CMD_REMOVE_FROM_ALBUM: u32 = 16;
+const CMD_NEW_ALBUM: u32 = 17;
+const CMD_RENAME_ALBUM: u32 = 18;
+const CMD_DELETE_ALBUM: u32 = 19;
+const CMD_IMMERSIVE: u32 = 20;
+/// "Add to album" entries: this plus the album's place in the list.
+const CMD_ALBUM_BASE: u32 = 1000;
+
+/// What a save in the background produced: the saved file and whether it is a copy.
+type SaveResult = std::result::Result<(PathBuf, bool), String>;
 /// A postponed library refresh.
 const TIMER_LIBRARY: usize = 4;
 /// How long that zoom takes (design: 250-350 ms).
@@ -234,7 +266,7 @@ pub struct App {
     library_mode: bool,
     lib: crate::library_view::LibraryView,
     grid_thumbs: crate::library_view::Thumbs,
-    grid_requested: HashMap<i64, u64>,
+    grid_requested: HashMap<(i64, u64), u64>,
     /// The library changed; the grid refreshes at most every half second.
     lib_refreshed: std::time::Instant,
     /// The viewer was opened from this grid tile (to return to it).
@@ -244,6 +276,13 @@ pub struct App {
     /// The photo on screen is a favorite: (asset, favorite), looked up once per photo.
     favorite: Option<(PathBuf, Option<i64>, bool)>,
     originals: Option<lumita_core::originals::Originals>,
+    /// The editor, while it is open (design §5.6).
+    editor: Option<crate::editor::Editor>,
+    editor_hover: Option<crate::editor::Control>,
+    /// A save under way delivers its result here.
+    saved: std::sync::Arc<std::sync::Mutex<Option<SaveResult>>>,
+    /// The slideshow is running.
+    slideshow: bool,
 }
 
 /// The display the window is on, for sizing.
@@ -405,7 +444,12 @@ impl App {
                 notice: None,
                 originals: lumita_core::originals::Originals::default_dir()
                     .and_then(|d| lumita_core::originals::Originals::new(d).ok()),
+                editor: None,
+                editor_hover: None,
+                saved: Default::default(),
+                slideshow: false,
             });
+            crate::actions::dark_menus();
             let title = HSTRING::from("Lumita");
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
@@ -648,7 +692,9 @@ impl App {
 
     fn render_all(&mut self) -> Result<()> {
         self.render_scene()?;
-        if self.library_mode {
+        if self.editor.is_some() {
+            self.render_editor()?;
+        } else if self.library_mode {
             self.render_library()?;
         } else {
             self.render_photo()?;
@@ -687,6 +733,9 @@ impl App {
     }
 
     fn render_photo(&mut self) -> Result<()> {
+        if self.editor.is_some() || self.library_mode {
+            return Ok(()); // they draw the photo layer themselves
+        }
         let dest = self.photo_rect();
         let filter = match (self.sizing(), self.zoom_now()) {
             (Some(s), Some(z)) => s.filter(z),
@@ -724,6 +773,12 @@ impl App {
     }
 
     fn render_overlay(&mut self) -> Result<()> {
+        if self.editor.is_some() {
+            return self.render_editor();
+        }
+        if self.library_mode {
+            return self.render_library();
+        }
         let frost = self.settings.backdrop == Backdrop::Frost;
         let hover = self.hover;
         let n = self.files.len();
@@ -894,7 +949,7 @@ impl App {
         // Floating toolbar (design §5.4): rotate left/right, delete, info, immersive.
         let (_, wh) = g.size_dip();
         if self_has_photo {
-            g.fill_round(toolbar::bar(ww, wh), toolbar::BUTTON / 2.0, patch)?;
+            g.fill_round(toolbar::bar(ww, wh, video), toolbar::BUTTON / 2.0, patch)?;
             let fg = color(0xffffff, 0.9);
             for (a, r) in toolbar::buttons(ww, wh, video) {
                 let (glyph, mirror) = match a {
@@ -1290,8 +1345,8 @@ impl App {
                 }
             }
             match d.kind {
-                Kind::Packed { id, .. } => {
-                    self.grid_thumbs.insert(id, gpu, bytes, &[]);
+                Kind::Packed { id, offset, .. } => {
+                    self.grid_thumbs.insert((id, offset), gpu, bytes, &[]);
                     grid_changed = true;
                 }
                 Kind::Thumb(_) => {
@@ -1440,6 +1495,15 @@ impl App {
             Action::Favorite => self.toggle_favorite(),
             Action::PlayPause => self.toggle_play(),
             Action::Mute => self.toggle_mute(),
+            Action::Edit => self.enter_editor(),
+            Action::More => {
+                let (ww, wh) = self.gfx()?.size_dip();
+                let at = toolbar::buttons(ww, wh, self.showing_video())
+                    .into_iter()
+                    .find(|(a, _)| *a == Action::More)
+                    .map_or((ww / 2.0, wh / 2.0), |(_, r)| (r.left, r.top));
+                self.more_menu(at)
+            }
         }
     }
 
@@ -1680,7 +1744,8 @@ impl App {
         let show = toolbar::controls_visible(idle, over, self.immersive)
             || self.undo.is_some()
             || self.info_open
-            || self.library_mode;
+            || self.library_mode
+            || self.editor.is_some();
         if show != self.controls_shown {
             self.controls_shown = show;
             let (a, b) = if show { (0.0, 1.0) } else { (1.0, 0.0) };
@@ -1940,7 +2005,28 @@ impl App {
     /// Read the grid's contents again (collection, folders, progress).
     fn refresh_library(&mut self) {
         let Some(l) = &self.library else { return };
-        self.lib.tiles = l.tiles(&self.lib.collection);
+        self.lib.tiles = l.tiles(&self.lib.source_collection());
+        self.lib.albums = l.albums();
+        // An album that was deleted: back to all photos.
+        if let lumita_core::library::Collection::Album(id) = self.lib.collection
+            && !self.lib.albums.iter().any(|a| a.id == id)
+        {
+            self.lib.collection = lumita_core::library::Collection::All;
+            self.lib.tiles = l.tiles(&self.lib.collection);
+        }
+        let ids: std::collections::HashSet<i64> = self.lib.tiles.iter().map(|t| t.id).collect();
+        self.lib.selected.retain(|id| ids.contains(id));
+        self.lib.cards = match self.lib.mode {
+            crate::library_view::Mode::Grid => Vec::new(),
+            crate::library_view::Mode::Years => {
+                crate::library_view::cards(&self.lib.tiles, false, |_, y, _| y.to_string())
+            }
+            crate::library_view::Mode::Months => {
+                crate::library_view::cards(&self.lib.tiles, true, |t, _, _| {
+                    crate::library_view::month_label(t)
+                })
+            }
+        };
         self.lib.folders = l.folders();
         self.lib.sources = l.sources();
         self.lib.progress = l.progress();
@@ -1996,7 +2082,10 @@ impl App {
         self.library_mode = false;
         self.gfx()?.clear(Layer::Photo)?;
         // The grid's thumbnail stands in until the photo is decoded.
-        if let Some(t) = self.grid_thumbs.get(&tile.id).cloned() {
+        if let Some(t) = crate::library_view::thumb_key(&tile)
+            .and_then(|k| self.grid_thumbs.get(&k))
+            .cloned()
+        {
             self.thumbs.insert(tile.path.clone(), t, 256 * 256 * 4, &[]);
         }
         self.anim = Some((from, std::time::Instant::now()));
@@ -2022,12 +2111,61 @@ impl App {
     fn library_click(&mut self, x: f32, y: f32) -> Result<()> {
         use crate::library_view::{Hit as L, PickerHit};
         let (w, h) = self.gfx()?.size_dip();
+        let area = crate::library_view::LibraryView::grid_area(w, h);
         match self.lib.hit(x, y, w, h) {
-            Some(L::Tile(i)) => return self.open_tile(i),
-            Some(L::Collection(c)) => {
-                if c != self.lib.collection {
-                    self.lib.collection = c;
+            Some(L::Tile(i)) => {
+                let ctrl = crate::win::key_down(VK_CONTROL);
+                let shift = crate::win::key_down(VK_SHIFT);
+                if ctrl || shift {
+                    self.lib.select(i, shift);
+                } else {
+                    self.lib.clear_selection();
+                    return self.open_tile(i);
+                }
+            }
+            Some(L::Card(i)) => {
+                use crate::library_view::Mode;
+                let Some(card) = self.lib.cards.get(i).cloned() else {
+                    return Ok(());
+                };
+                match self.lib.mode {
+                    Mode::Years => {
+                        // Into the months, at that year's first.
+                        self.lib.mode = Mode::Months;
+                        self.lib.at_end = false;
+                        self.refresh_library();
+                        if let Some(k) = self.lib.cards.iter().position(|c| c.year == card.year) {
+                            self.lib.scroll_to_top(k, &area);
+                        }
+                    }
+                    _ => {
+                        // Into all photos, at that month's first.
+                        self.lib.mode = Mode::Grid;
+                        self.lib.collection = lumita_core::library::Collection::All;
+                        self.lib.at_end = false;
+                        self.refresh_library();
+                        self.lib.scroll_to_top(card.first, &area);
+                    }
+                }
+            }
+            Some(L::Mode(m)) => {
+                if m != self.lib.mode {
+                    self.lib.mode = m;
                     self.lib.at_end = true;
+                    self.lib.clear_selection();
+                    self.refresh_library();
+                }
+            }
+            Some(L::NewAlbum) => {
+                let ids: Vec<i64> = self.lib.selection().iter().map(|t| t.id).collect();
+                self.new_album(ids);
+            }
+            Some(L::Collection(c)) => {
+                if c != self.lib.collection || self.lib.mode != crate::library_view::Mode::Grid {
+                    self.lib.collection = c;
+                    self.lib.mode = crate::library_view::Mode::Grid;
+                    self.lib.at_end = true;
+                    self.lib.clear_selection();
                     self.refresh_library();
                 }
             }
@@ -2087,6 +2225,20 @@ impl App {
         let area = crate::library_view::LibraryView::grid_area(w, h);
         let page = area.bottom - area.top - 80.0;
         match key {
+            VK_ESCAPE if !self.lib.selected.is_empty() => self.lib.clear_selection(),
+            VK_A if crate::win::key_down(VK_CONTROL)
+                && self.lib.mode == crate::library_view::Mode::Grid =>
+            {
+                self.lib.selected = self.lib.tiles.iter().map(|t| t.id).collect();
+            }
+            VK_C if crate::win::key_down(VK_CONTROL) && !self.lib.selected.is_empty() => {
+                let targets = self.library_targets(None);
+                return self.run_command(CMD_COPY, targets, None);
+            }
+            VK_DELETE if !self.lib.selected.is_empty() => {
+                let targets = self.library_targets(None);
+                return self.run_command(CMD_DELETE, targets, None);
+            }
             VK_ESCAPE if self.current.is_some() => {
                 // Back to the photo that was on screen.
                 self.library_mode = false;
@@ -2109,18 +2261,32 @@ impl App {
         let (w, h) = self.gfx()?.size_dip();
         let area = crate::library_view::LibraryView::grid_area(w, h);
         self.lib.clamp(&area);
+        let cards = self.lib.mode != crate::library_view::Mode::Grid;
+        // The tile behind each visible cell: itself, or a card's hero.
+        let tile_of = |lib: &crate::library_view::LibraryView, i: usize| -> Option<usize> {
+            if cards {
+                lib.cards.get(i).map(|c| c.hero)
+            } else {
+                Some(i)
+            }
+        };
         // Thumbnails to load: on screen and two rows around.
         if let (Some(wk), Some(l)) = (&self.worker, &self.library) {
             let generation = wk.generation();
             for (i, _) in self.lib.visible(&area, 2) {
-                let t = &self.lib.tiles[i];
-                if self.grid_thumbs.contains(&t.id)
-                    || self.grid_requested.get(&t.id) == Some(&generation)
+                let Some(t) = tile_of(&self.lib, i).and_then(|k| self.lib.tiles.get(k)) else {
+                    continue;
+                };
+                let Some(key) = crate::library_view::thumb_key(t) else {
+                    continue;
+                };
+                if self.grid_thumbs.contains(&key)
+                    || self.grid_requested.get(&key) == Some(&generation)
                 {
                     continue;
                 }
                 if let Some((pack, offset, len)) = t.thumb {
-                    self.grid_requested.insert(t.id, generation);
+                    self.grid_requested.insert(key, generation);
                     wk.request(Request {
                         generation,
                         path: l.pack_path(pack),
@@ -2133,32 +2299,67 @@ impl App {
                 }
             }
         }
-        let tiles: Vec<(gfx::Rect, Option<GpuPhoto>, gfx::Color, Option<String>)> = self
+        // (where, thumbnail, placeholder, video length, selected, card label and count)
+        type Cell = (
+            gfx::Rect,
+            Option<GpuPhoto>,
+            gfx::Color,
+            Option<String>,
+            bool,
+            Option<(String, String)>,
+        );
+        let tiles: Vec<Cell> = self
             .lib
             .visible(&area, 0)
             .into_iter()
-            .map(|(i, r)| {
-                let t = &self.lib.tiles[i];
-                let video = crate::library_view::is_video(t)
+            .filter_map(|(i, r)| {
+                let t = &self.lib.tiles[tile_of(&self.lib, i)?];
+                let video = (!cards && crate::library_view::is_video(t))
                     .then(|| crate::library_view::short_duration(t.duration.unwrap_or(0.0)));
-                (
+                let label = if cards {
+                    self.lib.cards.get(i).map(|c| {
+                        let n = if c.count == 1 {
+                            "1 item".to_string()
+                        } else {
+                            format!("{} items", c.count)
+                        };
+                        (c.label.clone(), n)
+                    })
+                } else {
+                    None
+                };
+                Some((
                     r,
-                    self.grid_thumbs.get(&t.id).cloned(),
+                    crate::library_view::thumb_key(t)
+                        .and_then(|k| self.grid_thumbs.get(&k))
+                        .cloned(),
                     crate::library_view::placeholder(t),
                     video,
-                )
+                    self.lib.selected.contains(&t.id),
+                    label,
+                ))
             })
             .collect();
-        let pill = self
-            .lib
-            .last_scroll
-            .filter(|s| s.elapsed().as_secs_f32() < 1.2)
-            .and_then(|_| {
-                self.lib
-                    .visible(&area, 0)
-                    .first()
-                    .map(|(i, _)| crate::library_view::month_label(self.lib.tiles[*i].taken))
-            });
+        let pill = if !self.lib.selected.is_empty() {
+            let n = self.lib.selected.len();
+            Some(if n == 1 {
+                "1 selected  ·  right-click for actions".to_string()
+            } else {
+                format!("{n} selected  ·  right-click for actions")
+            })
+        } else {
+            self.lib
+                .last_scroll
+                .filter(|s| s.elapsed().as_secs_f32() < 1.2 && !cards)
+                .and_then(|_| {
+                    self.lib
+                        .visible(&area, 0)
+                        .first()
+                        .map(|(i, _)| crate::library_view::month_label(self.lib.tiles[*i].taken))
+                })
+        };
+        let notice = self.notice.as_ref().map(|(t, _)| t.clone());
+        let years = self.lib.mode == crate::library_view::Mode::Years;
         let rows = self.lib.panel_layout(h);
         let progress = self.lib.progress;
         let picker = self.lib.picker.as_ref().map(|p| {
@@ -2174,17 +2375,48 @@ impl App {
         // The grid.
         g.begin(Layer::Photo)?;
         g.push_clip_round(area, 0.0)?;
-        for (r, thumb, placeholder, video) in &tiles {
+        for (r, thumb, placeholder, video, selected, label) in &tiles {
+            let radius = if cards { 10.0 } else { 0.0 };
             match thumb {
                 Some(t) => g.draw_photo(
                     t,
                     *r,
-                    0.0,
+                    radius,
                     false,
                     true,
                     lumita_render::sizing::Filter::HighQuality,
                 )?,
-                None => g.fill_round(*r, 0.0, *placeholder)?,
+                None => g.fill_round(*r, radius, *placeholder)?,
+            }
+            if let Some((name, count)) = label {
+                // The year or month over a darkened band at the bottom of the card.
+                let big = years;
+                let band = gfx::rect(
+                    r.left,
+                    r.bottom - if big { 64.0 } else { 48.0 },
+                    r.right,
+                    r.bottom,
+                );
+                g.push_clip_round(*r, radius)?;
+                g.fill_round(band, 0.0, color(0x000000, 0.42))?;
+                g.pop_clip();
+                let size = if big { 22.0 } else { 15.0 };
+                let tr = gfx::rect(
+                    band.left + 14.0,
+                    band.top + 6.0,
+                    band.right - 10.0,
+                    band.top + 8.0 + size * 1.4,
+                );
+                g.text_left(name, tr, size, color(0xffffff, 0.97), true)?;
+                let cr = gfx::rect(tr.left, tr.bottom - 2.0, tr.right, band.bottom - 4.0);
+                g.text_left(count, cr, 11.0, color(0xffffff, 0.75), false)?;
+            }
+            if *selected {
+                let inset = gfx::rect(r.left + 2.0, r.top + 2.0, r.right - 2.0, r.bottom - 2.0);
+                g.stroke_round(inset, 0.0, color(0x60cdff, 1.0), 4.0)?;
+                let dot = gfx::rect(r.right - 26.0, r.top + 6.0, r.right - 6.0, r.top + 26.0);
+                g.fill_round(dot, 10.0, color(0x60cdff, 1.0))?;
+                g.icon('\u{E73E}', dot, 11.0, color(0x000000, 0.9), false)?;
             }
             if let Some(d) = video {
                 let tr = gfx::rect(
@@ -2221,17 +2453,24 @@ impl App {
         )?;
         let white = color(0xffffff, 0.92);
         let muted = color(0xffffff, 0.55);
-        for (k, (r, (label, count, _, indent), selected)) in rows.iter().enumerate() {
-            if k == 3 {
-                let hr = gfx::rect(r.left + 12.0, r.top - 26.0, r.right, r.top - 4.0);
-                g.text_left("Folders", hr, 11.0, muted, false)?;
+        for (r, row, selected) in rows.iter() {
+            if row.hit.is_none() {
+                // A section heading.
+                let hr = gfx::rect(r.left + 12.0, r.top + 8.0, r.right, r.bottom);
+                g.text_left(&row.label, hr, 11.0, muted, false)?;
+                continue;
             }
             if *selected {
                 g.fill_round(*r, 6.0, color(0xffffff, 0.10))?;
             }
-            let lr = gfx::rect(r.left + 12.0 + indent, r.top, r.right - 44.0, r.bottom);
-            g.text_left(label, lr, 13.0, white, *selected)?;
-            if let Some(n) = count {
+            let lr = gfx::rect(r.left + 12.0 + row.indent, r.top, r.right - 44.0, r.bottom);
+            let fg = if row.hit == Some(crate::library_view::Hit::NewAlbum) {
+                color(0x60cdff, 0.95)
+            } else {
+                white
+            };
+            g.text_left(&row.label, lr, 13.0, fg, *selected)?;
+            if let Some(n) = row.count {
                 let nr = gfx::rect(r.right - 48.0, r.top, r.right - 10.0, r.bottom);
                 g.text(&n.to_string(), nr, 11.0, muted)?;
             }
@@ -2252,11 +2491,16 @@ impl App {
             false,
         )?;
         g.text_left("Photo folders…", sr, 12.0, color(0x60cdff, 0.95), false)?;
-        if let Some(label) = &pill {
+        if let Some(label) = notice.as_ref().or(pill.as_ref()) {
             let tw = g.text_width(label, 13.0)? + 32.0;
             let cx = (area.left + area.right) / 2.0;
             let r = gfx::rect(cx - tw / 2.0, 8.0, cx + tw / 2.0, 8.0 + layout::BUTTON_H);
-            g.fill_round(r, layout::BUTTON_H / 2.0, patch)?;
+            let fill = if notice.is_some() {
+                color(0x202020, 0.9)
+            } else {
+                patch
+            };
+            g.fill_round(r, layout::BUTTON_H / 2.0, fill)?;
             g.text(label, r, 13.0, white)?;
         }
         if empty {
@@ -2350,7 +2594,7 @@ impl App {
     }
 
     fn interactive_areas(&self) -> Vec<gfx::Rect> {
-        if self.library_mode {
+        if self.library_mode || self.editor.is_some() {
             // Everything below the caption row takes the mouse (the top drags the window).
             let (ww, wh) = self
                 .gfx
@@ -2373,7 +2617,7 @@ impl App {
         let mut out: Vec<gfx::Rect> = self.filmstrip_band().into_iter().collect();
         if let Some(g) = &self.gfx {
             let (ww, wh) = g.size_dip();
-            out.push(toolbar::bar(ww, wh));
+            out.push(toolbar::bar(ww, wh, self.showing_video()));
             out.extend(toolbar::nav_buttons(ww, wh).map(|(_, r)| r));
             if self.undo.is_some() {
                 out.push(toast_rect(ww));
@@ -2463,6 +2707,870 @@ impl App {
             && y < r.bottom
         {
             return self.toggle_play();
+        }
+        Ok(())
+    }
+
+    /// Say something briefly (a pill at the top of the viewer, library or editor).
+    fn say(&mut self, text: impl Into<String>) -> Result<()> {
+        self.notice = Some((text.into(), std::time::Instant::now()));
+        self.render_overlay()?;
+        self.gfx()?.commit()
+    }
+
+    /// Open the editor on the photo on screen (design §5.6).
+    fn enter_editor(&mut self) -> Result<()> {
+        if self.editor.is_some() {
+            return Ok(());
+        }
+        let Some(c) = &self.current else {
+            return Ok(());
+        };
+        if is_video(&c.path) {
+            return Ok(());
+        }
+        if c.photo.is_none() {
+            return self.say("Wait until the photo has downloaded, then edit it");
+        }
+        let path = c.path.clone();
+        let (ww, wh) = self.gfx()?.size_dip();
+        let s = self.gfx()?.scale();
+        let Some(photo) = self.current.as_ref().and_then(|c| c.photo.as_ref()) else {
+            return Ok(());
+        };
+        // The preview box: the editor's photo area, in pixels.
+        let (bw, bh) = (
+            ((ww - 360.0).max(200.0) * s) as u32,
+            ((wh - 80.0).max(200.0) * s) as u32,
+        );
+        let o = photo.orientation;
+        let screen = self.codec.decode_screen(photo, bw, bh)?;
+        let small = self.codec.decode_scaled(photo, 200, 200)?;
+        let src = crate::editor::upright(&screen, o);
+        let small = crate::editor::upright(&small, o);
+        let can_revert = self.originals.as_ref().is_some_and(|x| x.has(&path));
+        let g = self
+            .gfx
+            .as_ref()
+            .ok_or(windows::core::Error::from(E_FAIL))?;
+        let ed = crate::editor::Editor::new(path, src, &small, can_revert, g);
+        if let Some(p) = &self.player {
+            p.pause();
+        }
+        self.info_open = false;
+        self.slideshow = false;
+        self.editor = Some(ed);
+        self.editor_hover = None;
+        self.gfx()?.set_opacity(Layer::Sharp, 0.0)?;
+        self.gfx()?.clear(Layer::Sharp)?;
+        self.gfx()?.set_opacity(Layer::Overlay, 1.0)?;
+        self.controls_shown = true;
+        self.render_all()
+    }
+
+    /// Draw the editor: the preview on the photo layer, the panel and crop box on the overlay.
+    fn render_editor(&mut self) -> Result<()> {
+        let frost = self.settings.backdrop == Backdrop::Frost;
+        let hover = self.hover;
+        let ehover = self.editor_hover;
+        let notice = self.notice.as_ref().map(|(t, _)| t.clone());
+        let Some(mut ed) = self.editor.take() else {
+            return Ok(());
+        };
+        let result = (|| -> Result<()> {
+            let g = self
+                .gfx
+                .as_mut()
+                .ok_or(windows::core::Error::from(E_FAIL))?;
+            let (ww, wh) = g.size_dip();
+            let l = ed.layout(ww, wh);
+            let s = g.scale();
+            let a = l.area;
+            let max = (
+                ((a.right - a.left) * s) as u32,
+                ((a.bottom - a.top) * s) as u32,
+            );
+            ed.refresh(g, max)?;
+            g.begin(Layer::Photo)?;
+            if let (Some(p), Some(r)) = (&ed.gpu, ed.photo_rect(&l)) {
+                g.shadow(r, layout::RADIUS_SMALL)?;
+                g.draw_photo(
+                    p,
+                    r,
+                    layout::RADIUS_SMALL,
+                    false,
+                    false,
+                    lumita_render::sizing::Filter::HighQuality,
+                )?;
+            }
+            g.end(Layer::Photo)?;
+            g.begin(Layer::Overlay)?;
+            let patch = if frost {
+                color(0x2b2b2b, 0.35)
+            } else {
+                color(0x202020, 0.78)
+            };
+            draw_caption(g, ww, hover, patch)?;
+            ed.draw_overlay(g, &l, ehover)?;
+            if let Some(text) = &notice {
+                let w = g.text_width(text, 13.0)? + 32.0;
+                let cx = (a.left + a.right) / 2.0;
+                let r = rect(cx - w / 2.0, 12.0, cx + w / 2.0, 12.0 + layout::BUTTON_H);
+                g.fill_round(r, layout::BUTTON_H / 2.0, color(0x202020, 0.9))?;
+                g.text(text, r, 13.0, color(0xffffff, 0.95))?;
+            }
+            g.end(Layer::Overlay)
+        })();
+        self.editor = Some(ed);
+        result
+    }
+
+    /// Redraw the editor and show it.
+    fn editor_changed(&mut self) -> Result<()> {
+        self.render_editor()?;
+        self.gfx()?.commit()
+    }
+
+    fn editor_layout(&self) -> Option<crate::editor::Layout> {
+        let (ww, wh) = self.gfx.as_ref()?.size_dip();
+        Some(self.editor.as_ref()?.layout(ww, wh))
+    }
+
+    /// The button goes down in the editor: start dragging a slider or the crop box.
+    fn editor_down(&mut self, x: f32, y: f32) -> Result<bool> {
+        use crate::editor::{Control, Drag, Editor};
+        let Some(l) = self.editor_layout() else {
+            return Ok(false);
+        };
+        let Some(ed) = self.editor.as_mut() else {
+            return Ok(false);
+        };
+        if ed.saving {
+            return Ok(true);
+        }
+        if let Some(Control::Slider(sl)) = ed.hit(&l, x, y)
+            && let Some((_, _, row, track)) = l.sliders.iter().find(|(k, ..)| *k == sl)
+        {
+            // The name resets the slider; the track sets it.
+            if y < row.top + 18.0 {
+                ed.reset_slider(sl);
+            } else {
+                ed.set_slider(sl, Editor::slider_value(sl, track, x));
+                ed.drag = Some(Drag::Slider(sl));
+            }
+            self.editor_changed()?;
+            return Ok(true);
+        }
+        if let Some(h) = ed.crop_handle(&l, x, y) {
+            ed.drag = Some(Drag::Crop(h, ed.edit.crop, (x, y)));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn editor_move(&mut self, x: f32, y: f32) -> Result<()> {
+        use crate::editor::{Drag, Editor};
+        let Some(l) = self.editor_layout() else {
+            return Ok(());
+        };
+        let Some(ed) = self.editor.as_mut() else {
+            return Ok(());
+        };
+        match ed.drag {
+            Some(Drag::Slider(sl)) => {
+                if let Some((_, _, _, track)) = l.sliders.iter().find(|(k, ..)| *k == sl) {
+                    ed.set_slider(sl, Editor::slider_value(sl, track, x));
+                    return self.editor_changed();
+                }
+            }
+            Some(Drag::Crop(h, start, from)) => {
+                ed.drag_crop(&l, h, start, from, (x, y));
+                return self.editor_changed();
+            }
+            None => {
+                let hover = ed.hit(&l, x, y);
+                if hover != self.editor_hover {
+                    self.editor_hover = hover;
+                    return self.editor_changed();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The button comes up: the end of a drag, or a click on the panel.
+    fn editor_up(&mut self, x: f32, y: f32) -> Result<()> {
+        use crate::editor::Control;
+        let Some(l) = self.editor_layout() else {
+            return Ok(());
+        };
+        let Some(ed) = self.editor.as_mut() else {
+            return Ok(());
+        };
+        if ed.drag.take().is_some() {
+            return self.editor_changed();
+        }
+        if ed.saving {
+            return Ok(());
+        }
+        match ed.hit(&l, x, y) {
+            Some(Control::Tab(t)) => ed.set_tab(t),
+            Some(Control::RotateLeft) => ed.rotate_left(),
+            Some(Control::Mirror) => ed.mirror(),
+            Some(Control::Aspect(a)) => ed.set_aspect(a),
+            Some(Control::Portrait(p)) => {
+                use crate::editor::Aspect;
+                if !matches!(ed.aspect, Aspect::Free | Aspect::Square) {
+                    ed.set_portrait(p);
+                }
+            }
+            Some(Control::ResetCrop) => ed.reset_crop(),
+            Some(Control::ResetAll) => ed.reset_all(),
+            Some(Control::Look(look)) => ed.set_look(look),
+            Some(Control::Save) => {
+                let copy = !ed.in_place;
+                return self.editor_save(copy);
+            }
+            Some(Control::SaveCopy) => return self.editor_save(true),
+            Some(Control::Cancel) => return self.close_editor(false).map(|_| ()),
+            Some(Control::Revert) => return self.revert_current(),
+            Some(Control::Slider(_)) | None => return Ok(()),
+        }
+        self.editor_changed()
+    }
+
+    /// Leave the editor; with unsaved changes, ask first (unless `force`).
+    fn close_editor(&mut self, force: bool) -> Result<bool> {
+        let Some(ed) = &self.editor else {
+            return Ok(true);
+        };
+        if ed.saving {
+            return Ok(false);
+        }
+        if !force && !ed.edit.is_identity() && !self.confirm("Discard your edits?") {
+            return Ok(false);
+        }
+        self.editor = None;
+        self.editor_hover = None;
+        if self.current.as_ref().is_some_and(|c| c.sharp.is_some()) {
+            self.gfx()?.set_opacity(Layer::Sharp, 1.0)?;
+        }
+        self.gfx()?.clear(Layer::Photo)?;
+        self.render_all()?;
+        Ok(true)
+    }
+
+    /// Save the edit in the background: in place (the original kept for 30 days), or as a copy
+    /// next to it.
+    fn editor_save(&mut self, copy: bool) -> Result<()> {
+        use lumita_media::export::{self, Format};
+        let Some(ed) = self.editor.as_mut() else {
+            return Ok(());
+        };
+        if ed.saving || ed.edit.is_identity() {
+            return Ok(());
+        }
+        let format = if copy {
+            Format::for_copy(&ed.path)
+        } else {
+            match Format::in_place(&ed.path) {
+                Some(f) => f,
+                None => return Ok(()),
+            }
+        };
+        ed.saving = true;
+        let (path, edit) = (ed.path.clone(), ed.edit);
+        let slot = self.saved.clone();
+        let target = self.hwnd.0 as isize;
+        // Only turned: saved without re-encoding where the format allows (like the toolbar).
+        let only_turned = edit
+            == lumita_media::edit::Edit {
+                turns: edit.turns,
+                ..lumita_media::edit::Edit::default()
+            };
+        std::thread::spawn(move || {
+            let result = (|| -> SaveResult {
+                let originals = || {
+                    lumita_core::originals::Originals::default_dir()
+                        .and_then(|d| lumita_core::originals::Originals::new(d).ok())
+                        .ok_or("no place to keep the original")
+                };
+                if only_turned
+                    && !copy
+                    && lumita_core::originals::rotate(&originals()?, &path, i32::from(edit.turns))
+                        .is_ok()
+                {
+                    return Ok((path, false));
+                }
+                let codec = lumita_media::Codec::new().map_err(|e| e.to_string())?;
+                let src = export::load(&codec, &path)?;
+                let bytes = export::encode(&codec, &src, &edit, format)?;
+                if copy {
+                    let dest = export::copy_name(&path, format, "edited");
+                    export::write_new(&dest, &bytes).map_err(|e| e.to_string())?;
+                    Ok((dest, true))
+                } else {
+                    lumita_core::originals::save_in_place(&originals()?, &path, &bytes)
+                        .map_err(|e| e.to_string())?;
+                    Ok((path, false))
+                }
+            })();
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(result);
+            }
+            crate::win::post(target, WM_APP_SAVED);
+        });
+        self.editor_changed()
+    }
+
+    /// Forget everything cached for a file that changed on disk.
+    fn forget_cached(&mut self, path: &Path) {
+        self.sharp_cache.remove(&path.to_path_buf());
+        self.thumbs.remove(&path.to_path_buf());
+        self.thumbs_requested.remove(path);
+        self.favorite = None;
+    }
+
+    fn on_saved(&mut self) -> Result<()> {
+        let Some(result) = self.saved.lock().ok().and_then(|mut s| s.take()) else {
+            return Ok(());
+        };
+        match result {
+            Ok((dest, copy)) => {
+                let original = self.editor.as_ref().map(|e| e.path.clone());
+                self.editor = None;
+                self.editor_hover = None;
+                self.forget_cached(&dest);
+                if copy {
+                    // The copy goes next to the photo in the filmstrip, and is shown.
+                    let at = original
+                        .and_then(|o| self.files.iter().position(|f| *f == o))
+                        .map_or(self.files.len(), |i| i + 1);
+                    self.files.insert(at.min(self.files.len()), dest.clone());
+                    self.index = at.min(self.files.len() - 1);
+                }
+                self.gfx()?.clear(Layer::Photo)?;
+                self.open(&dest)?;
+                if let Some(l) = &self.library {
+                    l.rescan();
+                }
+                let name = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.say(if copy {
+                    format!("Saved as {name}")
+                } else {
+                    "Saved  ·  the original is kept for 30 days".to_string()
+                })
+            }
+            Err(e) => {
+                timing::log(&format!("save: {e}"));
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.saving = false;
+                }
+                self.say(format!("Couldn't save: {e}"))
+            }
+        }
+    }
+
+    /// Put the original back (the editor's "Revert to original", or the More menu).
+    fn revert_current(&mut self) -> Result<()> {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        let Some(o) = &self.originals else {
+            return Ok(());
+        };
+        if !self.confirm("Put back the original photo? Your edits to it will be lost.") {
+            return Ok(());
+        }
+        if let Err(e) = o.revert(&path) {
+            return self.say(format!("Couldn't revert: {e}"));
+        }
+        self.editor = None;
+        self.editor_hover = None;
+        self.forget_cached(&path);
+        self.gfx()?.clear(Layer::Photo)?;
+        self.open(&path)?;
+        if let Some(l) = &self.library {
+            l.rescan();
+        }
+        self.say("Reverted to the original")
+    }
+
+    /// The "Add to album" submenu: every album, then New album.
+    fn album_menu(&mut self) -> crate::actions::Item {
+        use crate::actions::Item;
+        self.open_library();
+        let albums = self
+            .library
+            .as_ref()
+            .map(|l| l.albums())
+            .unwrap_or_default();
+        let mut items: Vec<Item> = albums
+            .iter()
+            .take(200)
+            .enumerate()
+            .map(|(k, a)| Item::Command(CMD_ALBUM_BASE + k as u32, a.name.clone(), true, false))
+            .collect();
+        if !items.is_empty() {
+            items.push(Item::Separator);
+        }
+        items.push(Item::Command(
+            CMD_NEW_ALBUM,
+            "New album…".into(),
+            true,
+            false,
+        ));
+        Item::Sub("Add to album".into(), items)
+    }
+
+    /// The photo on screen as a command target: (asset, path).
+    fn viewer_targets(&mut self) -> Vec<(Option<i64>, PathBuf)> {
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return Vec::new();
+        };
+        self.open_library();
+        let id = self.library.as_ref().and_then(|l| l.find(&path));
+        vec![(id, path)]
+    }
+
+    /// The selected tiles, or the tile right-clicked when it is not part of the selection.
+    fn library_targets(&self, clicked: Option<usize>) -> Vec<(Option<i64>, PathBuf)> {
+        if let Some(i) = clicked
+            && let Some(t) = self.lib.tiles.get(i)
+            && !self.lib.selected.contains(&t.id)
+        {
+            return vec![(Some(t.id), t.path.clone())];
+        }
+        self.lib
+            .selection()
+            .into_iter()
+            .map(|t| (Some(t.id), t.path.clone()))
+            .collect()
+    }
+
+    /// The viewer's More menu (toolbar or right-click), at `at` (DIP).
+    fn more_menu(&mut self, at: (f32, f32)) -> Result<()> {
+        use crate::actions::Item;
+        let Some(path) = self.current.as_ref().map(|c| c.path.clone()) else {
+            return Ok(());
+        };
+        let video = is_video(&path);
+        let kept = self.originals.as_ref().is_some_and(|o| o.has(&path));
+        let albums = self.album_menu();
+        let mut items = Vec::new();
+        if !video {
+            items.push(Item::Command(CMD_EDIT, "Edit\tE".into(), true, false));
+        }
+        items.extend([
+            Item::Command(CMD_COPY, "Copy\tCtrl+C".into(), true, false),
+            Item::Command(CMD_DUPLICATE, "Duplicate".into(), true, false),
+            Item::Command(CMD_COPY_TO, "Copy to folder…".into(), true, false),
+            Item::Command(CMD_SHARE, "Share…".into(), true, false),
+            Item::Separator,
+            albums,
+            Item::Separator,
+            Item::Command(
+                CMD_SLIDESHOW,
+                "Slideshow".into(),
+                self.files.len() > 1,
+                false,
+            ),
+        ]);
+        if !video {
+            items.extend([
+                Item::Command(
+                    CMD_WALLPAPER,
+                    "Set as desktop background".into(),
+                    true,
+                    false,
+                ),
+                Item::Command(CMD_LOCK_SCREEN, "Set as lock screen".into(), true, false),
+                Item::Command(CMD_PRINT, "Print…\tCtrl+P".into(), true, false),
+            ]);
+        }
+        items.extend([
+            Item::Separator,
+            Item::Command(CMD_SHOW_IN_FOLDER, "Show in folder".into(), true, false),
+        ]);
+        if kept {
+            items.push(Item::Command(
+                CMD_REVERT,
+                "Revert to original".into(),
+                true,
+                false,
+            ));
+        }
+        let Some(cmd) = crate::actions::popup(self.hwnd, &items, at.0, at.1) else {
+            return Ok(());
+        };
+        let targets = self.viewer_targets();
+        self.run_command(cmd, targets, None)
+    }
+
+    /// Right-click in the library: on a tile (with the selection), or on an album in the panel.
+    fn library_menu(&mut self, x: f32, y: f32) -> Result<()> {
+        use crate::actions::Item;
+        use crate::library_view::Hit as L;
+        use lumita_core::library::Collection;
+        let (w, h) = self.gfx()?.size_dip();
+        match self.lib.hit(x, y, w, h) {
+            Some(L::Collection(Collection::Album(id))) => {
+                let items = [
+                    Item::Command(CMD_RENAME_ALBUM, "Rename album…".into(), true, false),
+                    Item::Command(CMD_DELETE_ALBUM, "Delete album".into(), true, false),
+                ];
+                let Some(cmd) = crate::actions::popup(self.hwnd, &items, x, y) else {
+                    return Ok(());
+                };
+                self.run_command(cmd, Vec::new(), Some(id))
+            }
+            Some(L::Tile(i)) => {
+                let targets = self.library_targets(Some(i));
+                if targets.len() == 1 && !self.lib.selected.contains(&self.lib.tiles[i].id) {
+                    self.lib.clear_selection();
+                }
+                let n = targets.len();
+                let favorites = targets.iter().all(|(id, _)| {
+                    id.is_some_and(|id| self.library.as_ref().is_some_and(|l| l.is_favorite(id)))
+                });
+                let album = match self.lib.collection {
+                    Collection::Album(a) if self.lib.mode == crate::library_view::Mode::Grid => {
+                        Some(a)
+                    }
+                    _ => None,
+                };
+                let albums = self.album_menu();
+                let mut items = Vec::new();
+                if n == 1 {
+                    items.push(Item::Command(CMD_OPEN, "Open".into(), true, false));
+                }
+                items.push(albums);
+                if album.is_some() {
+                    items.push(Item::Command(
+                        CMD_REMOVE_FROM_ALBUM,
+                        "Remove from album".into(),
+                        true,
+                        false,
+                    ));
+                }
+                items.extend([
+                    Item::Command(
+                        if favorites {
+                            CMD_UNFAVORITE
+                        } else {
+                            CMD_FAVORITE
+                        },
+                        if favorites {
+                            "Remove from favorites".into()
+                        } else {
+                            "Add to favorites".into()
+                        },
+                        true,
+                        false,
+                    ),
+                    Item::Separator,
+                    Item::Command(CMD_COPY, "Copy\tCtrl+C".into(), true, false),
+                    Item::Command(CMD_COPY_TO, "Copy to folder…".into(), true, false),
+                    Item::Command(CMD_SHARE, "Share…".into(), true, false),
+                    Item::Command(CMD_SHOW_IN_FOLDER, "Show in folder".into(), n == 1, false),
+                    Item::Separator,
+                    Item::Command(
+                        CMD_DELETE,
+                        if n == 1 {
+                            "Delete\tDel".into()
+                        } else {
+                            format!("Delete {n} items\tDel")
+                        },
+                        true,
+                        false,
+                    ),
+                ]);
+                let Some(cmd) = crate::actions::popup(self.hwnd, &items, x, y) else {
+                    return self.render_all();
+                };
+                if cmd == CMD_OPEN {
+                    return self.open_tile(i);
+                }
+                self.run_command(cmd, targets, album)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Ask for a name and make an album holding `ids`.
+    fn new_album(&mut self, ids: Vec<i64>) {
+        self.open_library();
+        if let Some(name) = crate::actions::ask_text(self.hwnd, "New album", "Album name", "")
+            && let Some(l) = &self.library
+        {
+            l.new_album(&name, ids);
+            self.lib.clear_selection();
+        }
+    }
+
+    /// Carry out a menu command on `targets` (asset, path); `album` is the album it concerns.
+    fn run_command(
+        &mut self,
+        cmd: u32,
+        targets: Vec<(Option<i64>, PathBuf)>,
+        album: Option<i64>,
+    ) -> Result<()> {
+        let paths: Vec<PathBuf> = targets.iter().map(|(_, p)| p.clone()).collect();
+        let ids: Vec<i64> = targets.iter().filter_map(|(id, _)| *id).collect();
+        let first = paths.first().cloned();
+        let name_of = |p: &Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        match cmd {
+            CMD_EDIT => self.enter_editor(),
+            CMD_IMMERSIVE => self.act(Action::Immersive),
+            CMD_COPY => {
+                // One photo also goes on the clipboard as a picture.
+                let image = match paths.as_slice() {
+                    [one] if !is_video(one) && !lumita_media::shell::is_cloud_only(one) => {
+                        self.codec.open(one).ok().and_then(|p| {
+                            let img = self.codec.decode_scaled(&p, 4096, 4096).ok()?;
+                            Some(crate::editor::upright(&img, p.orientation))
+                        })
+                    }
+                    _ => None,
+                };
+                match crate::actions::copy_to_clipboard(self.hwnd, &paths, image.as_ref()) {
+                    Ok(()) if paths.len() == 1 => self.say("Copied"),
+                    Ok(()) => self.say(format!("Copied {} items", paths.len())),
+                    Err(e) => self.say(format!("Couldn't copy: {e}")),
+                }
+            }
+            CMD_DUPLICATE => {
+                let Some(p) = first else { return Ok(()) };
+                let dir = p.parent().unwrap_or(Path::new(".")).to_path_buf();
+                let dest = crate::actions::free_name(&dir, &p, true);
+                if let Err(e) = std::fs::copy(&p, &dest) {
+                    return self.say(format!("Couldn't duplicate: {e}"));
+                }
+                if !self.library_mode
+                    && let Some(i) = self.files.iter().position(|f| *f == p)
+                {
+                    self.files.insert(i + 1, dest.clone());
+                }
+                if let Some(l) = &self.library {
+                    l.rescan();
+                }
+                self.say(format!("Duplicated as {}", name_of(&dest)))
+            }
+            CMD_COPY_TO => {
+                let Some(folder) = pick_folder(self.hwnd) else {
+                    return Ok(());
+                };
+                let mut done = 0;
+                for p in &paths {
+                    let dest = crate::actions::free_name(&folder, p, false);
+                    if std::fs::copy(p, &dest).is_ok() {
+                        done += 1;
+                    }
+                }
+                let to = name_of(&folder);
+                if done == paths.len() {
+                    self.say(if done == 1 {
+                        format!("Copied to {to}")
+                    } else {
+                        format!("Copied {done} items to {to}")
+                    })
+                } else {
+                    self.say(format!("Copied {done} of {} items to {to}", paths.len()))
+                }
+            }
+            CMD_SHARE => match crate::actions::share(self.hwnd, &paths) {
+                Ok(()) => Ok(()),
+                Err(e) => self.say(format!("Couldn't open Share: {}", e.message())),
+            },
+            CMD_WALLPAPER | CMD_LOCK_SCREEN => {
+                let Some(p) = first else { return Ok(()) };
+                let jpeg = match crate::actions::upright_jpeg(&p) {
+                    Ok(j) => j,
+                    Err(e) => return self.say(format!("Couldn't use this photo: {e}")),
+                };
+                let (r, done) = if cmd == CMD_WALLPAPER {
+                    (
+                        crate::actions::set_wallpaper(&jpeg),
+                        "Set as desktop background",
+                    )
+                } else {
+                    (crate::actions::set_lock_screen(&jpeg), "Set as lock screen")
+                };
+                match r {
+                    Ok(()) => self.say(done),
+                    Err(e) => self.say(format!("Windows said no: {}", e.message())),
+                }
+            }
+            CMD_PRINT => {
+                let Some(p) = first else { return Ok(()) };
+                // Windows prints JPEG, PNG and the like itself; others go through an upright JPEG.
+                let plain = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    ["jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff"]
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(e))
+                });
+                let file = if plain {
+                    p
+                } else {
+                    match crate::actions::upright_jpeg(&p) {
+                        Ok(j) => j,
+                        Err(e) => return self.say(format!("Couldn't print: {e}")),
+                    }
+                };
+                if crate::actions::print(self.hwnd, &file) {
+                    Ok(())
+                } else {
+                    self.say("Windows can't print this file")
+                }
+            }
+            CMD_SLIDESHOW => self.start_slideshow(),
+            CMD_SHOW_IN_FOLDER => {
+                if let Some(p) = first {
+                    crate::info::show_in_folder(&p);
+                }
+                Ok(())
+            }
+            CMD_REVERT => self.revert_current(),
+            CMD_FAVORITE | CMD_UNFAVORITE => {
+                if let Some(l) = &self.library {
+                    for id in &ids {
+                        l.set_favorite(*id, cmd == CMD_FAVORITE);
+                    }
+                }
+                self.favorite = None;
+                self.render_all()
+            }
+            CMD_DELETE => {
+                if paths.is_empty() {
+                    return Ok(());
+                }
+                if paths.len() > 1
+                    && !self.confirm(&format!("Move {} items to the Recycle Bin?", paths.len()))
+                {
+                    return Ok(());
+                }
+                let mut all = paths.clone();
+                for p in &paths {
+                    if let Some(partner) = lumita_core::delete::live_photo_partner(p) {
+                        all.push(partner);
+                    }
+                }
+                lumita_core::delete::delete(&all, Some(self.hwnd))?;
+                self.lib.clear_selection();
+                if let Some(l) = &self.library {
+                    l.rescan();
+                }
+                Ok(())
+            }
+            CMD_REMOVE_FROM_ALBUM => {
+                if let (Some(l), Some(a)) = (&self.library, album) {
+                    l.remove_from_album(a, ids);
+                }
+                self.lib.clear_selection();
+                Ok(())
+            }
+            CMD_NEW_ALBUM => {
+                if ids.is_empty() && !paths.is_empty() {
+                    return self.say("Add this folder in the library to use albums");
+                }
+                self.new_album(ids);
+                Ok(())
+            }
+            CMD_RENAME_ALBUM => {
+                let Some(a) = album else { return Ok(()) };
+                let old = self
+                    .lib
+                    .albums
+                    .iter()
+                    .find(|x| x.id == a)
+                    .map(|x| x.name.clone())
+                    .unwrap_or_default();
+                if let Some(name) =
+                    crate::actions::ask_text(self.hwnd, "Rename album", "Album name", &old)
+                    && let Some(l) = &self.library
+                {
+                    l.rename_album(a, &name);
+                }
+                Ok(())
+            }
+            CMD_DELETE_ALBUM => {
+                let Some(a) = album else { return Ok(()) };
+                if self.confirm("Delete this album? The photos stay in your library.")
+                    && let Some(l) = &self.library
+                {
+                    l.delete_album(a);
+                }
+                Ok(())
+            }
+            c if c >= CMD_ALBUM_BASE => {
+                if ids.is_empty() {
+                    return self.say("Add this folder in the library to use albums");
+                }
+                let albums = self
+                    .library
+                    .as_ref()
+                    .map(|l| l.albums())
+                    .unwrap_or_default();
+                let Some(a) = albums.get((c - CMD_ALBUM_BASE) as usize) else {
+                    return Ok(());
+                };
+                if let Some(l) = &self.library {
+                    l.add_to_album(a.id, ids.clone());
+                }
+                self.lib.clear_selection();
+                let name = a.name.clone();
+                self.say(if ids.len() == 1 {
+                    format!("Added to {name}")
+                } else {
+                    format!("Added {} items to {name}", ids.len())
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Show the folder's photos one after another, full window, until a key or click.
+    fn start_slideshow(&mut self) -> Result<()> {
+        if self.files.len() < 2 {
+            return Ok(());
+        }
+        self.slideshow = true;
+        self.immersive = true;
+        self.info_open = false;
+        crate::win::set_timer(self.hwnd, TIMER_SLIDE, SLIDE_MS);
+        self.update_controls()
+    }
+
+    fn stop_slideshow(&mut self) -> Result<()> {
+        if !self.slideshow {
+            return Ok(());
+        }
+        self.slideshow = false;
+        self.immersive = false;
+        crate::win::kill_timer(self.hwnd, TIMER_SLIDE);
+        self.update_controls()
+    }
+
+    /// The next photo in the slideshow (videos skipped), from the start again at the end.
+    fn slide(&mut self) -> Result<()> {
+        if !self.slideshow || self.editor.is_some() || self.library_mode {
+            return self.stop_slideshow();
+        }
+        let n = self.files.len();
+        for k in 1..=n {
+            let i = (self.index + k) % n;
+            if !is_video(&self.files[i]) {
+                self.index = i;
+                let p = self.files[i].clone();
+                return self.open(&p);
+            }
         }
         Ok(())
     }
@@ -2700,6 +3808,43 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
             }
             None => Ok(None),
         },
+        WM_MOUSEMOVE if app.editor.is_some() => {
+            let (x, y) = dip_from_lparam(hwnd, lp, false);
+            app.editor_move(x, y)?;
+            done
+        }
+        WM_LBUTTONDOWN if app.editor.is_some() => {
+            let (x, y) = dip_from_lparam(hwnd, lp, false);
+            if app.editor_down(x, y)? {
+                crate::win::capture(hwnd);
+            }
+            done
+        }
+        WM_LBUTTONUP if app.editor.is_some() => {
+            crate::win::release_capture();
+            let (x, y) = dip_from_lparam(hwnd, lp, false);
+            app.editor_up(x, y)?;
+            done
+        }
+        WM_RBUTTONUP if app.library_mode && app.editor.is_none() => {
+            let (x, y) = dip_from_lparam(hwnd, lp, false);
+            app.library_menu(x, y)?;
+            done
+        }
+        WM_RBUTTONUP if app.editor.is_none() && app.current.is_some() => {
+            let (x, y) = dip_from_lparam(hwnd, lp, false);
+            app.stop_slideshow()?;
+            app.more_menu((x, y))?;
+            done
+        }
+        WM_APP_SAVED => {
+            app.on_saved()?;
+            done
+        }
+        WM_TIMER if wp.0 == TIMER_SLIDE => {
+            app.slide()?;
+            done
+        }
         WM_MOUSEMOVE => {
             app.pointer_moved()?;
             if let Some(((sx, sy), (px, py))) = app.drag {
@@ -2734,7 +3879,11 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                 crate::win::release_capture();
             } else {
                 let (x, y) = dip_from_lparam(hwnd, lp, false);
-                app.click(x, y)?;
+                if app.slideshow {
+                    app.stop_slideshow()?;
+                } else {
+                    app.click(x, y)?;
+                }
             }
             done
         }
@@ -2770,6 +3919,25 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
         }
         WM_APP_DECODED => {
             app.on_decoded()?;
+            done
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if app.editor.is_some() => done,
+        WM_KEYDOWN if app.editor.is_some() => {
+            match VIRTUAL_KEY(wp.0 as u16) {
+                VK_ESCAPE => {
+                    app.close_editor(false)?;
+                }
+                VK_S if crate::win::key_down(VK_CONTROL) => {
+                    let copy = app.editor.as_ref().is_some_and(|e| !e.in_place)
+                        || crate::win::key_down(VK_SHIFT);
+                    app.editor_save(copy)?;
+                }
+                _ => {}
+            }
+            done
+        }
+        WM_KEYDOWN if app.slideshow && !app.library_mode => {
+            app.stop_slideshow()?;
             done
         }
         WM_MOUSEWHEEL if app.library_mode => {
@@ -2838,6 +4006,15 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Result
                     })?
                 }
                 VK_DELETE => app.act(Action::Delete)?,
+                VK_E => app.act(Action::Edit)?,
+                VK_C if crate::win::key_down(VK_CONTROL) => {
+                    let targets = app.viewer_targets();
+                    app.run_command(CMD_COPY, targets, None)?
+                }
+                VK_P if crate::win::key_down(VK_CONTROL) => {
+                    let targets = app.viewer_targets();
+                    app.run_command(CMD_PRINT, targets, None)?
+                }
                 VK_I => app.act(Action::Immersive)?,
                 VK_L => app.enter_library()?,
                 VK_SPACE => app.toggle_play()?,

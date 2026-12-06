@@ -19,11 +19,13 @@ Windows 11 split its Photos app in two: a bare *Photo Viewer*, and a gallery bui
 
 **Opens in a blink.** Double-click a photo and it is there, sharp, in about a seventh of a second: a borderless, frosted window, the rest of the folder in a filmstrip below, and controls that fade away until you need them. Videos play right there too, with the filmstrip unfolding into a frame strip you drag to scrub.
 
-**Your whole library, calmly.** Open Lumita from Start and every photo and video in your folders is there, newest first, in a grid with nothing printed on it. Videos, Favorites and your real folder tree are one click away; a photo zooms straight out of its tile into the viewer.
+**Your whole library, calmly.** Open Lumita from Start and every photo and video in your folders is there, newest first, in a grid with nothing printed on it. Step back to Years and Months, keep albums, and find Videos, Favorites and your real folder tree one click away; a photo zooms straight out of its tile into the viewer.
 
 <p align="center"><img src="docs/screenshots/library.jpg" alt="The library: a side panel with All photos, Videos, Favorites and Folders, and a grid of photos" width="860"></p>
 
 **iPhone photos as they are.** HEIC and Display P3 colour without paid extensions, HEVC video with sound, RAW previews, and PNG, GIF, WebP, TIFF and more. iCloud and OneDrive folders work as they are: files not on this PC show their thumbnail without downloading.
+
+**Edit, then share.** Crop to any shape, straighten, rotate and mirror; set light and colour with a few sliders, or pick a look (Vivid, Film, Mono…). Save in place, or as a copy, with the date, place and camera details kept. Copy, duplicate, share, print, or set a photo as your desktop or lock screen from the ⋯ menu.
 
 **Careful with your photos.** Rotate without losing quality (JPEG, PNG and HEIC: only the orientation changes), delete to the Recycle Bin with Undo, and every original you change is kept for 30 days. Info shows when, with what and where a photo was taken, with Show in folder.
 
@@ -42,21 +44,23 @@ Windows 11, 64-bit. The installer is not code-signed yet, so SmartScreen may ask
 | **← →** | Previous, next |
 | **Space** · **M** | Play or pause · sound on or off |
 | **R** · **Shift+R** | Rotate right · left |
+| **E** | Edit (**Ctrl+S** saves, **Esc** cancels) |
+| **Ctrl+C** · **Ctrl+P** | Copy · print |
 | **Delete** · **Ctrl+Z** | Delete to the Recycle Bin · undo |
 | **Alt+Enter** | Info |
 | **L** | Library |
 | **I** · **F** | Immersive · frosted or clear window |
 | **Esc** | Close, or back to the photo from the library |
 
-The wheel or a pinch zooms; in the library, Ctrl + wheel changes the tile size.
+The wheel or a pinch zooms; in the library, Ctrl + wheel changes the tile size, and Ctrl- or Shift-click selects photos to add to an album, copy, share or delete together (right-click for the menu).
 
 ## Private by design
 
-No account, no cloud, no telemetry. Your photos stay where they are: Lumita keeps a small index and thumbnails on your PC, and only changes a photo when you rotate or delete it.
+No account, no cloud, no telemetry. Your photos stay where they are: Lumita keeps a small index and thumbnails on your PC, and only changes a photo when you rotate, edit or delete it (and keeps the original for 30 days).
 
 ## What's next
 
-Lumita 0.2 is everything you need to view and browse. Next, in 0.3: simple edits (crop, straighten, mirror, filters and adjustments), copy and share, Years and Months, and albums. Then search ("dog", "beach"), places and trips, and on-device People. Follow the [roadmap](https://github.com/users/Vapor-ex/projects/1), and [open an issue](https://github.com/Vapor-ex/Lumita/issues) with what you miss from the old Windows Photos app.
+Lumita 0.3 covers viewing, browsing and simple edits. Next, in 0.4: search ("dog", "beach"), places and trips, and on-device People. Follow the [roadmap](https://github.com/users/Vapor-ex/projects/1), and [open an issue](https://github.com/Vapor-ex/Lumita/issues) with what you miss from the old Windows Photos app.
 
 ## Build from source
 

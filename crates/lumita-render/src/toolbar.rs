@@ -14,25 +14,37 @@ pub enum Action {
     Mute,
     /// Mark the photo as a favorite (or not).
     Favorite,
+    /// Open the editor (photos only).
+    Edit,
+    /// Everything else: copy, share, albums, background, print, slideshow…
+    More,
 }
 
-pub const ACTIONS: [Action; 6] = [
-    Action::RotateLeft,
-    Action::RotateRight,
-    Action::Favorite,
-    Action::Delete,
-    Action::Info,
-    Action::Immersive,
-];
-
-/// The toolbar's buttons: for a video, play/pause and mute replace rotate (design §5.8).
-pub fn actions(video: bool) -> [Action; 6] {
-    let mut a = ACTIONS;
+/// The toolbar's buttons: for a video, play/pause and mute replace rotate (design §5.8), and
+/// there is no editor.
+pub fn actions(video: bool) -> Vec<Action> {
     if video {
-        a[0] = Action::PlayPause;
-        a[1] = Action::Mute;
+        vec![
+            Action::PlayPause,
+            Action::Mute,
+            Action::Favorite,
+            Action::Delete,
+            Action::Info,
+            Action::Immersive,
+            Action::More,
+        ]
+    } else {
+        vec![
+            Action::RotateLeft,
+            Action::RotateRight,
+            Action::Edit,
+            Action::Favorite,
+            Action::Delete,
+            Action::Info,
+            Action::Immersive,
+            Action::More,
+        ]
     }
-    a
 }
 
 /// Playback icons: play or pause, sound or muted.
@@ -64,6 +76,8 @@ pub fn glyph(a: Action) -> (char, bool) {
         Action::PlayPause => (GLYPH_PLAY, false),
         Action::Mute => (GLYPH_SOUND, false),
         Action::Favorite => (GLYPH_HEART, false),
+        Action::Edit => ('\u{E70F}', false),
+        Action::More => ('\u{E712}', false),
     }
 }
 
@@ -101,8 +115,8 @@ pub fn nav_hit(width: f32, height: f32, x: f32, y: f32) -> Option<Nav> {
 }
 
 /// The toolbar's pill (DIP).
-pub fn bar(width: f32, height: f32) -> Rect {
-    let w = BUTTON * ACTIONS.len() as f32 + 20.0;
+pub fn bar(width: f32, height: f32, video: bool) -> Rect {
+    let w = BUTTON * actions(video).len() as f32 + 20.0;
     let top = height - FROM_BOTTOM;
     rect(
         width / 2.0 - w / 2.0,
@@ -113,13 +127,16 @@ pub fn bar(width: f32, height: f32) -> Rect {
 }
 
 /// Each button's rectangle (DIP).
-pub fn buttons(width: f32, height: f32, video: bool) -> [(Action, Rect); 6] {
-    let b = bar(width, height);
-    let actions = actions(video);
-    std::array::from_fn(|k| {
-        let x = b.left + 10.0 + k as f32 * BUTTON;
-        (actions[k], rect(x, b.top, x + BUTTON, b.bottom))
-    })
+pub fn buttons(width: f32, height: f32, video: bool) -> Vec<(Action, Rect)> {
+    let b = bar(width, height, video);
+    actions(video)
+        .into_iter()
+        .enumerate()
+        .map(|(k, a)| {
+            let x = b.left + 10.0 + k as f32 * BUTTON;
+            (a, rect(x, b.top, x + BUTTON, b.bottom))
+        })
+        .collect()
 }
 
 /// The button under `(x, y)`.
@@ -142,7 +159,7 @@ mod tests {
 
     #[test]
     fn toolbar_is_centered_above_the_filmstrip() {
-        let b = bar(1000.0, 800.0);
+        let b = bar(1000.0, 800.0, false);
         assert!(((b.left + b.right) / 2.0 - 500.0).abs() < 1e-3);
         assert!(b.bottom <= 800.0 - crate::filmstrip::FROM_BOTTOM);
     }
@@ -154,6 +171,12 @@ mod tests {
             assert_eq!(hit(1000.0, 800.0, false, x, y), Some(a));
         }
         assert_eq!(hit(1000.0, 800.0, false, 10.0, 10.0), None);
+        assert!(
+            !actions(true).contains(&Action::Edit),
+            "no editor for videos"
+        );
+        let width = |b: Rect| b.right - b.left;
+        assert!(width(bar(1000.0, 800.0, true)) < width(bar(1000.0, 800.0, false)));
     }
 
     #[test]
