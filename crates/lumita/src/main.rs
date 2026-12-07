@@ -7,7 +7,9 @@
 
 #![windows_subsystem = "windows"]
 
+mod actions;
 mod app;
+mod editor;
 mod info;
 mod instance;
 mod library_view;

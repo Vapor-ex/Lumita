@@ -100,6 +100,40 @@ api! {
     heif_encoder_release: fn(Ptr);
     heif_context_encode_image: fn(Ptr, Ptr, Ptr, Ptr, *mut Ptr) -> HeifError;
     heif_context_write_to_file: fn(Ptr, *const c_char) -> HeifError;
+    heif_context_write: fn(Ptr, *mut Writer, *mut c_void) -> HeifError;
+    heif_encoder_set_lossy_quality: fn(Ptr, c_int) -> HeifError;
+    heif_image_set_raw_color_profile: fn(Ptr, *const c_char, *const c_void, usize) -> HeifError;
+    heif_context_add_exif_metadata: fn(Ptr, Ptr, *const c_void, c_int) -> HeifError;
+}
+
+/// libheif's `heif_writer`: where an encoded file goes (here, into memory).
+#[repr(C)]
+struct Writer {
+    writer_api_version: c_int,
+    write: unsafe extern "C" fn(Ptr, *const c_void, usize, *mut c_void) -> HeifError,
+}
+
+/// `heif_writer::write`: append the encoded file to the `Vec<u8>` behind `userdata`.
+unsafe extern "C" fn write_to_vec(
+    _ctx: Ptr,
+    data: *const c_void,
+    size: usize,
+    userdata: *mut c_void,
+) -> HeifError {
+    // SAFETY: `userdata` is the `&mut Vec<u8>` that `encode` passed to `heif_context_write`,
+    // alive and not otherwise borrowed during that call; libheif hands `size` readable bytes at
+    // `data` (null only with size 0).
+    unsafe {
+        let out = &mut *(userdata as *mut Vec<u8>);
+        if size > 0 && !data.is_null() {
+            out.extend_from_slice(std::slice::from_raw_parts(data as *const u8, size));
+        }
+    }
+    HeifError {
+        code: 0,
+        subcode: 0,
+        message: c"Success".as_ptr(),
+    }
 }
 
 // SAFETY: plain function pointers into a DLL that stays loaded for the process's lifetime.
@@ -360,7 +394,93 @@ impl HeifFile {
     }
 }
 
-/// Encode RGB pixels as a HEIC file with Kvazaar (tests now; Save in 0.4). `path` must be ASCII.
+/// Encode an (opaque, premultiplied BGRA) image as HEIC with Kvazaar, in memory, at `quality`
+/// (0-100), with an EXIF block (a TIFF structure) and an ICC profile if given: saving an edit.
+pub fn encode(
+    img: &Image,
+    quality: u8,
+    exif: Option<&[u8]>,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let api = api().ok_or("HEIC support (heif.dll) is not installed")?;
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 || img.pixels.len() < img.stride as usize * (h - 1) + w * 4 {
+        return Err("empty image".into());
+    }
+    let mut out: Vec<u8> = Vec::new();
+    // SAFETY: the image's plane is allocated by libheif for `w × h` interleaved RGB with a stride
+    // of at least `w * 3`, null-checked; each row written is `w * 3` bytes, built from a source
+    // row sliced (bounds-checked) out of `img`. Profile and EXIF pointers come from live slices
+    // with their own lengths. `out` outlives the write call that appends to it through the
+    // writer. The encoder, image and context are released on every path.
+    unsafe {
+        let ctx = (api.heif_context_alloc)();
+        let mut him = std::ptr::null_mut();
+        let result = (|| {
+            (api.heif_image_create)(w as c_int, h as c_int, COLORSPACE_RGB, CHROMA_RGB, &mut him)
+                .ok()?;
+            (api.heif_image_add_plane)(him, CHANNEL_INTERLEAVED, w as c_int, h as c_int, 8).ok()?;
+            let mut stride = 0usize;
+            let plane = (api.heif_image_get_plane2)(him, CHANNEL_INTERLEAVED, &mut stride);
+            if plane.is_null() || stride < w * 3 {
+                return Err("no plane".to_string());
+            }
+            for y in 0..h {
+                let src = &img.pixels[y * img.stride as usize..][..w * 4];
+                let dst = std::slice::from_raw_parts_mut(plane.add(y * stride), w * 3);
+                for (d, s) in dst
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    *d = [s[2], s[1], s[0]];
+                }
+            }
+            if let Some(p) = icc {
+                (api.heif_image_set_raw_color_profile)(
+                    him,
+                    c"prof".as_ptr(),
+                    p.as_ptr() as *const c_void,
+                    p.len(),
+                )
+                .ok()?;
+            }
+            let mut enc = std::ptr::null_mut();
+            (api.heif_context_get_encoder_for_format)(ctx, COMPRESSION_HEVC, &mut enc).ok()?;
+            let _ = (api.heif_encoder_set_lossy_quality)(enc, c_int::from(quality.min(100)));
+            let mut handle = std::ptr::null_mut();
+            let r =
+                (api.heif_context_encode_image)(ctx, him, enc, std::ptr::null_mut(), &mut handle);
+            (api.heif_encoder_release)(enc);
+            r.ok()?;
+            if let Some(e) = exif.filter(|e| e.len() < i32::MAX as usize) {
+                let _ = (api.heif_context_add_exif_metadata)(
+                    ctx,
+                    handle,
+                    e.as_ptr() as *const c_void,
+                    e.len() as c_int,
+                );
+            }
+            if !handle.is_null() {
+                (api.heif_image_handle_release)(handle);
+            }
+            let mut writer = Writer {
+                writer_api_version: 1,
+                write: write_to_vec,
+            };
+            (api.heif_context_write)(ctx, &mut writer, &mut out as *mut Vec<u8> as *mut c_void).ok()
+        })();
+        if !him.is_null() {
+            (api.heif_image_release)(him);
+        }
+        (api.heif_context_free)(ctx);
+        result?;
+    }
+    Ok(out)
+}
+
+/// Encode RGB pixels as a HEIC file with Kvazaar (tests). `path` must be ASCII.
 pub fn encode_rgb(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
     let api = api().ok_or("heif.dll not found")?;
     let c_path = std::ffi::CString::new(path.to_str().ok_or("path")?).map_err(|e| e.to_string())?;

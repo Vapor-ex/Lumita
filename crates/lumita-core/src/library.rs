@@ -51,6 +51,17 @@ pub enum Collection {
     Favorites,
     /// The photos directly in one folder.
     Folder(PathBuf),
+    /// An album, by id.
+    Album(i64),
+}
+
+/// An album, as the side panel lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Album {
+    pub id: i64,
+    pub name: String,
+    /// Photos and videos in it (removed files not counted).
+    pub count: u64,
 }
 
 /// One photo or video, as the grid needs it.
@@ -86,6 +97,11 @@ enum Job {
     /// Thumbnails that failed to decode: index these again.
     Reindex(Vec<i64>),
     Favorite(i64, bool),
+    NewAlbum(String, Vec<i64>),
+    AddToAlbum(i64, Vec<i64>),
+    RemoveFromAlbum(i64, Vec<i64>),
+    RenameAlbum(i64, String),
+    DeleteAlbum(i64),
     Quit,
 }
 
@@ -149,7 +165,17 @@ fn open_db(path: &Path) -> rusqlite::Result<Connection> {
              UNIQUE(volume, file_id));
          CREATE INDEX IF NOT EXISTS assets_taken ON assets(taken);
          CREATE INDEX IF NOT EXISTS assets_folder ON assets(folder);
-         CREATE INDEX IF NOT EXISTS assets_path ON assets(path);",
+         CREATE INDEX IF NOT EXISTS assets_path ON assets(path);
+         CREATE TABLE IF NOT EXISTS albums(
+             id INTEGER PRIMARY KEY,
+             name TEXT NOT NULL,
+             created INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS album_items(
+             album INTEGER NOT NULL,
+             asset INTEGER NOT NULL,
+             added INTEGER NOT NULL,
+             PRIMARY KEY(album, asset));
+         CREATE INDEX IF NOT EXISTS album_items_asset ON album_items(asset);",
     )?;
     Ok(c)
 }
@@ -229,11 +255,16 @@ impl Library {
         let Ok(c) = self.read.lock() else {
             return Vec::new();
         };
-        let (filter, folder) = match collection {
-            Collection::All => ("", None),
-            Collection::Videos => ("AND kind = 1", None),
-            Collection::Favorites => ("AND favorite = 1", None),
-            Collection::Folder(f) => ("AND folder = ?1", Some(f.display().to_string())),
+        let (filter, folder, album) = match collection {
+            Collection::All => ("", None, None),
+            Collection::Videos => ("AND kind = 1", None, None),
+            Collection::Favorites => ("AND favorite = 1", None, None),
+            Collection::Folder(f) => ("AND folder = ?1", Some(f.display().to_string()), None),
+            Collection::Album(id) => (
+                "AND id IN (SELECT asset FROM album_items WHERE album = ?1)",
+                None,
+                Some(*id),
+            ),
         };
         let sql = format!(
             "SELECT id, taken, width, height, kind, color, thumb_pack, thumb_off, thumb_len,
@@ -268,9 +299,10 @@ impl Library {
                 duration: r.get(10)?,
             })
         };
-        let rows = match &folder {
-            Some(f) => st.query_map(params![f], map),
-            None => st.query_map([], map),
+        let rows = match (&folder, album) {
+            (Some(f), _) => st.query_map(params![f], map),
+            (None, Some(a)) => st.query_map(params![a], map),
+            (None, None) => st.query_map([], map),
         };
         rows.map(|r| r.flatten().collect()).unwrap_or_default()
     }
@@ -334,6 +366,66 @@ impl Library {
 
     pub fn set_favorite(&self, id: i64, on: bool) {
         let _ = self.jobs.send(Job::Favorite(id, on));
+    }
+
+    /// Every album, by name, with how many photos it holds.
+    pub fn albums(&self) -> Vec<Album> {
+        let Ok(c) = self.read.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = c.prepare(
+            "SELECT al.id, al.name,
+                    (SELECT COUNT(*) FROM album_items i JOIN assets a ON a.id = i.asset
+                     WHERE i.album = al.id AND a.removed IS NULL)
+             FROM albums al ORDER BY al.name COLLATE NOCASE, al.id",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |r| {
+            Ok(Album {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                count: r.get::<_, i64>(2)? as u64,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// The albums an asset is in.
+    pub fn albums_of(&self, asset: i64) -> Vec<i64> {
+        let Ok(c) = self.read.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = c.prepare("SELECT album FROM album_items WHERE asset = ?1") else {
+            return Vec::new();
+        };
+        st.query_map(params![asset], |r| r.get(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Make an album holding `assets` (which may be empty).
+    pub fn new_album(&self, name: &str, assets: Vec<i64>) {
+        let _ = self.jobs.send(Job::NewAlbum(name.to_string(), assets));
+    }
+
+    pub fn add_to_album(&self, album: i64, assets: Vec<i64>) {
+        let _ = self.jobs.send(Job::AddToAlbum(album, assets));
+    }
+
+    /// Take photos out of an album (the files are not touched).
+    pub fn remove_from_album(&self, album: i64, assets: Vec<i64>) {
+        let _ = self.jobs.send(Job::RemoveFromAlbum(album, assets));
+    }
+
+    pub fn rename_album(&self, album: i64, name: &str) {
+        let _ = self.jobs.send(Job::RenameAlbum(album, name.to_string()));
+    }
+
+    /// Delete an album (its photos stay in the library and on disk).
+    pub fn delete_album(&self, album: i64) {
+        let _ = self.jobs.send(Job::DeleteAlbum(album));
     }
 
     /// The pack file a tile's thumbnail lives in.
@@ -586,6 +678,52 @@ impl Indexer {
                     );
                     (self.wake)();
                 }
+                Some(Job::NewAlbum(name, assets)) => {
+                    if self
+                        .db
+                        .execute(
+                            "INSERT INTO albums(name, created) VALUES (?1, ?2)",
+                            params![name, now()],
+                        )
+                        .is_ok()
+                    {
+                        let id = self.db.last_insert_rowid();
+                        self.add_to_album(id, &assets);
+                    }
+                    (self.wake)();
+                }
+                Some(Job::AddToAlbum(album, assets)) => {
+                    self.add_to_album(album, &assets);
+                    (self.wake)();
+                }
+                Some(Job::RemoveFromAlbum(album, assets)) => {
+                    if let Ok(tx) = self.db.transaction() {
+                        for a in &assets {
+                            let _ = tx.execute(
+                                "DELETE FROM album_items WHERE album = ?1 AND asset = ?2",
+                                params![album, a],
+                            );
+                        }
+                        let _ = tx.commit();
+                    }
+                    (self.wake)();
+                }
+                Some(Job::RenameAlbum(album, name)) => {
+                    let _ = self.db.execute(
+                        "UPDATE albums SET name = ?2 WHERE id = ?1",
+                        params![album, name],
+                    );
+                    (self.wake)();
+                }
+                Some(Job::DeleteAlbum(album)) => {
+                    let _ = self
+                        .db
+                        .execute("DELETE FROM album_items WHERE album = ?1", params![album]);
+                    let _ = self
+                        .db
+                        .execute("DELETE FROM albums WHERE id = ?1", params![album]);
+                    (self.wake)();
+                }
                 None => {
                     if self.quit.load(Ordering::Acquire) {
                         return;
@@ -730,6 +868,10 @@ impl Indexer {
                 "INSERT INTO assets(source, path, folder, volume, file_id, size, mtime, kind,
                  cloud, taken, seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
+            let mut replaced = tx.prepare(
+                "UPDATE assets SET volume = ?2, file_id = ?3, size = ?4, mtime = ?5, cloud = ?6,
+                 seen = ?7, indexed = 0 WHERE id = ?1",
+            )?;
             for (path, m) in files {
                 let size = m.len() as i64;
                 let modified = m.modified().unwrap_or(UNIX_EPOCH);
@@ -772,6 +914,14 @@ impl Indexer {
                             id, source, key, folder, size, mtime, cloud, generation, reindex
                         ])?;
                     }
+                    // The same path with a new file: saved in place by an editor (Lumita's
+                    // atomic save swaps in a new file). Still the same photo: it keeps its
+                    // favorite mark and albums.
+                    None if known.contains_key(&key.to_lowercase()) => {
+                        let id = known[&key.to_lowercase()].0;
+                        replaced
+                            .execute(params![id, volume, fid, size, mtime, cloud, generation])?;
+                    }
                     None => {
                         let kind = kind_of(path).unwrap_or(Kind::Photo) as i64;
                         insert.execute(params![
@@ -799,12 +949,31 @@ impl Indexer {
         tx.commit()
     }
 
-    /// Purge what was removed more than 30 days ago (design §6.5).
+    /// Purge what was removed more than 30 days ago (design §6.5), and album entries of assets
+    /// that are gone.
     fn purge(&mut self) {
         let _ = self.db.execute(
             "DELETE FROM assets WHERE removed IS NOT NULL AND removed < ?1",
             params![now() - KEEP_REMOVED],
         );
+        let _ = self.db.execute(
+            "DELETE FROM album_items WHERE asset NOT IN (SELECT id FROM assets)",
+            [],
+        );
+    }
+
+    fn add_to_album(&mut self, album: i64, assets: &[i64]) {
+        let Ok(tx) = self.db.transaction() else {
+            return;
+        };
+        let t = now();
+        for a in assets {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO album_items(album, asset, added) VALUES (?1, ?2, ?3)",
+                params![album, a, t],
+            );
+        }
+        let _ = tx.commit();
     }
 
     fn update_progress(&self, scanning: bool) {
@@ -1394,6 +1563,80 @@ mod tests {
         std::fs::remove_file(src.join("a.png")).unwrap();
         lib.rescan();
         wait_for(&lib, |l| l.tiles(&Collection::All).len() == 1);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn albums_and_edits_in_place() {
+        let root = temp("albums");
+        let src = root.join("Photos");
+        std::fs::create_dir_all(&src).unwrap();
+        let codec = lumita_media::Codec::new().unwrap();
+        for (name, shade) in [("a.png", 40), ("b.png", 120), ("c.png", 220)] {
+            photo(&codec, &src.join(name), shade);
+        }
+        let lib = Library::open(&root.join("data"), || {}).unwrap();
+        lib.set_sources(vec![src.clone()]);
+        wait_for(&lib, |l| l.progress().indexed == 3);
+        let id = |n: &str| lib.find(&src.join(n)).unwrap();
+        let (a, b, c) = (id("a.png"), id("b.png"), id("c.png"));
+
+        lib.new_album("Trip", vec![a, b]);
+        wait_for(&lib, |l| l.albums().len() == 1);
+        let trip = lib.albums()[0].clone();
+        assert_eq!((trip.name.as_str(), trip.count), ("Trip", 2));
+        lib.add_to_album(trip.id, vec![b, c]); // b again: no duplicate
+        wait_for(&lib, |l| l.albums()[0].count == 3);
+        lib.new_album("Beach", vec![]);
+        wait_for(&lib, |l| l.albums().len() == 2);
+        assert_eq!(
+            lib.albums()
+                .iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Beach", "Trip"],
+            "by name"
+        );
+        lib.remove_from_album(trip.id, vec![a]);
+        wait_for(&lib, |l| l.tiles(&Collection::Album(trip.id)).len() == 2);
+        assert_eq!(lib.albums_of(b), vec![trip.id]);
+        lib.rename_album(trip.id, "Summer");
+        wait_for(&lib, |l| l.albums().iter().any(|x| x.name == "Summer"));
+
+        // Saving an edit swaps in a new file at the same path: still the same photo, with its
+        // favorite mark and album, and its thumbnail is made again.
+        lib.set_favorite(b, true);
+        wait_for(&lib, |l| l.is_favorite(b));
+        let before = lib
+            .tiles(&Collection::All)
+            .into_iter()
+            .find(|t| t.id == b)
+            .unwrap();
+        let edited = lumita_media::Image {
+            width: 48,
+            height: 64,
+            stride: 192,
+            pixels: vec![10; 48 * 64 * 4],
+        };
+        let bytes = codec.encode(&edited, true, 0.0, None).unwrap();
+        lumita_media::export::replace(&src.join("b.png"), &bytes).unwrap();
+        lib.rescan();
+        wait_for(&lib, |l| {
+            l.tiles(&Collection::All)
+                .iter()
+                .find(|t| t.id == b)
+                .is_some_and(|t| (t.width, t.height) == (48, 64) && t.thumb != before.thumb)
+        });
+        assert_eq!(lib.find(&src.join("b.png")), Some(b));
+        assert!(lib.is_favorite(b));
+        assert_eq!(lib.albums_of(b), vec![trip.id]);
+        assert_eq!(lib.tiles(&Collection::All).len(), 3);
+
+        lib.delete_album(trip.id);
+        wait_for(&lib, |l| l.albums().len() == 1);
+        assert!(lib.albums_of(b).is_empty());
+        assert_eq!(lib.tiles(&Collection::All).len(), 3, "photos stay");
         drop(lib);
         let _ = std::fs::remove_dir_all(&root);
     }

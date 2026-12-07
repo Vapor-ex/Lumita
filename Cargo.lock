@@ -115,18 +115,20 @@ dependencies = [
 
 [[package]]
 name = "lumita"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "embed-resource",
  "lumita-core",
  "lumita-media",
  "lumita-render",
  "windows",
+ "windows-collections",
+ "windows-future",
 ]
 
 [[package]]
 name = "lumita-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "lumita-media",
  "rusqlite",
@@ -136,14 +138,14 @@ dependencies = [
 
 [[package]]
 name = "lumita-media"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "lumita-render"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "lumita-media",
  "windows",
@@ -152,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "lumita-ui"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "memchr"
