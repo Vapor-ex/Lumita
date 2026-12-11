@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 lumita-media = { path = "../lumita-media" }
-windows-numerics = "0.3"
+windows-numerics = "0.101"
 
 [dependencies.windows]
 workspace = true
