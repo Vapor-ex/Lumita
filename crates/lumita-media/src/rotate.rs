@@ -7,6 +7,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::Orientation;
+use crate::sniff::Kind;
 
 /// Where a JPEG's EXIF orientation value lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,25 +114,20 @@ impl From<windows::core::Error> for RotateError {
     }
 }
 
-/// Whether [`rotate`] can turn this file without loss.
+/// Whether [`rotate`] can turn this file without loss. The format is judged by content, so a
+/// JPEG saved as .HEIC turns like any JPEG.
 pub fn can_rotate(path: &Path) -> bool {
-    match ext(path).as_deref() {
-        Some("jpg" | "jpeg" | "jpe" | "jfif") => std::fs::read(path).ok().is_some_and(|b| {
+    match crate::sniff::kind(path) {
+        Kind::Jpeg => std::fs::read(path).ok().is_some_and(|b| {
             find_jpeg_orientation(&b).is_some()
                 || add_jpeg_orientation(&b, Orientation::Normal).is_some()
         }),
-        Some("png") => true,
-        Some("heic" | "heif" | "hif") => {
+        Kind::Png => true,
+        Kind::Heif => {
             std::fs::read(path).is_ok_and(|b| crate::heif_rotate::rotate(&b, 1).is_some())
         }
-        _ => false,
+        Kind::Other => false,
     }
-}
-
-fn ext(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
 }
 
 /// Rotate the photo at `path` by `quarter_turns` clockwise (negative: counter-clockwise), in
@@ -143,8 +139,8 @@ fn ext(path: &Path) -> Option<String> {
 ///   same folder and swapped in atomically.
 pub fn rotate(path: &Path, quarter_turns: i32) -> Result<Orientation, RotateError> {
     let turns = quarter_turns.rem_euclid(4);
-    match ext(path).as_deref() {
-        Some("jpg" | "jpeg" | "jpe" | "jfif") => {
+    match crate::sniff::kind(path) {
+        Kind::Jpeg => {
             let bytes = std::fs::read(path)?;
             let Some(found) = find_jpeg_orientation(&bytes) else {
                 // No orientation tag yet: add one (still lossless; the image data is untouched).
@@ -169,19 +165,19 @@ pub fn rotate(path: &Path, quarter_turns: i32) -> Result<Orientation, RotateErro
             f.sync_all()?;
             Ok(o)
         }
-        Some("png") => {
+        Kind::Png => {
             rotate_png(path, turns as u32)?;
             Ok(Orientation::Normal)
         }
         // libheif applies the rotation when decoding, so the photo reads as upright.
-        Some("heic" | "heif" | "hif") => {
+        Kind::Heif => {
             let bytes = std::fs::read(path)?;
             let turned =
                 crate::heif_rotate::rotate(&bytes, turns).ok_or(RotateError::Unsupported)?;
             replace_atomically(path, &turned)?;
             Ok(Orientation::Normal)
         }
-        _ => Err(RotateError::Unsupported),
+        Kind::Other => Err(RotateError::Unsupported),
     }
 }
 

@@ -62,16 +62,6 @@ pub(crate) fn from_bytes(f: &IWICImagingFactory, icc: &[u8]) -> Result<IWICColor
 ///
 /// `colorants` are the red, green and blue XYZ columns adapted to D50.
 pub fn matrix_profile(description: &str, colorants: [[f64; 3]; 3], gamma: f64) -> Vec<u8> {
-    fn s15(v: f64) -> [u8; 4] {
-        ((v * 65536.0).round() as i32).to_be_bytes()
-    }
-    fn xyz(v: [f64; 3]) -> Vec<u8> {
-        let mut t = b"XYZ \0\0\0\0".to_vec();
-        for c in v {
-            t.extend(s15(c));
-        }
-        t
-    }
     let mut desc = b"desc\0\0\0\0".to_vec();
     desc.extend((description.len() as u32 + 1).to_be_bytes());
     desc.extend(description.as_bytes());
@@ -83,10 +73,9 @@ pub fn matrix_profile(description: &str, colorants: [[f64; 3]; 3], gamma: f64) -
         t.extend(((gamma * 256.0).round() as u16).to_be_bytes());
         t
     };
-    let d50 = [0.9642, 1.0, 0.8249];
-    let tags: Vec<(&[u8; 4], Vec<u8>)> = vec![
+    assemble(&[
         (b"desc", desc),
-        (b"wtpt", xyz(d50)),
+        (b"wtpt", xyz(D50)),
         (b"rXYZ", xyz(colorants[0])),
         (b"gXYZ", xyz(colorants[1])),
         (b"bXYZ", xyz(colorants[2])),
@@ -94,12 +83,33 @@ pub fn matrix_profile(description: &str, colorants: [[f64; 3]; 3], gamma: f64) -
         (b"gTRC", curv.clone()),
         (b"bTRC", curv),
         (b"cprt", b"text\0\0\0\0none\0".to_vec()),
-    ];
+    ])
+}
+
+/// The D50 white point of the profile connection space.
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
+
+/// An ICC s15Fixed16 number.
+fn s15(v: f64) -> [u8; 4] {
+    ((v * 65536.0).round() as i32).to_be_bytes()
+}
+
+/// An ICC XYZ tag.
+fn xyz(v: [f64; 3]) -> Vec<u8> {
+    let mut t = b"XYZ \0\0\0\0".to_vec();
+    for c in v {
+        t.extend(s15(c));
+    }
+    t
+}
+
+/// Lay out a version 2.1 RGB display profile: 128-byte header, tag table, padded tag data.
+fn assemble(tags: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let table_len = 4 + 12 * tags.len();
     let mut offset = 128 + table_len;
     let mut table = (tags.len() as u32).to_be_bytes().to_vec();
     let mut data = Vec::new();
-    for (sig, body) in &tags {
+    for (sig, body) in tags {
         let padded = body.len().next_multiple_of(4);
         table.extend(*sig);
         table.extend((offset as u32).to_be_bytes());
@@ -118,7 +128,7 @@ pub fn matrix_profile(description: &str, colorants: [[f64; 3]; 3], gamma: f64) -
     h.extend(b"acsp");
     h.extend([0u8; 4 + 4 + 4 + 4 + 8]); // platform, flags, manufacturer, model, attributes
     h.extend(0u32.to_be_bytes()); // perceptual intent
-    for c in d50 {
+    for c in D50 {
         h.extend(s15(c));
     }
     h.extend([0u8; 4 + 16 + 28]); // creator, id, reserved
@@ -212,6 +222,57 @@ mod tests {
 
     fn p3() -> Vec<u8> {
         matrix_profile("Display P3 (test)", DISPLAY_P3, 2.2)
+    }
+
+    /// Shaped like the compact sRGB profile some Apple apps embed in PNGs: a version 2.1
+    /// header, but a version 4 'mluc' description and 'para' tone curves (one curve shared by
+    /// all three channels). Windows' color engine rejects it as invalid.
+    fn v2_header_with_v4_tags() -> Vec<u8> {
+        let text: Vec<u8> = "sRGB".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut desc = b"mluc\0\0\0\0".to_vec();
+        desc.extend(1u32.to_be_bytes()); // one record
+        desc.extend(12u32.to_be_bytes()); // record size
+        desc.extend(b"enUS");
+        desc.extend((text.len() as u32).to_be_bytes());
+        desc.extend(28u32.to_be_bytes()); // text offset from the start of the tag
+        desc.extend(text);
+        let mut para = b"para\0\0\0\0".to_vec();
+        para.extend(3u16.to_be_bytes()); // sRGB-shaped: (aX + b)^g above d, else cX
+        para.extend([0u8; 2]);
+        for v in [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] {
+            para.extend(s15(v));
+        }
+        assemble(&[
+            (b"desc", desc),
+            (b"cprt", b"text\0\0\0\0none\0".to_vec()),
+            (b"wtpt", xyz(D50)),
+            (b"rXYZ", xyz(SRGB[0])),
+            (b"gXYZ", xyz(SRGB[1])),
+            (b"bXYZ", xyz(SRGB[2])),
+            (b"rTRC", para.clone()),
+            (b"gTRC", para.clone()),
+            (b"bTRC", para),
+        ])
+    }
+
+    #[test]
+    fn profile_windows_rejects_still_shows_as_srgb() {
+        let d = TempDir::new("v2v4");
+        let path = d.0.join("apple-app.png");
+        write_solid(&path, [200, 100, 50], Some(&v2_header_with_v4_tags()));
+        let c = Codec::new().unwrap();
+        let p = c.open(&path).unwrap();
+        assert!(p.has_profile());
+        for img in [
+            c.decode_scaled(&p, 64, 48).unwrap(),
+            c.decode_screen(&p, 64, 48).unwrap(),
+        ] {
+            let [r, g, b] = center_rgb(&img);
+            assert!(
+                (r - 200).abs() <= 3 && (g - 100).abs() <= 3 && (b - 50).abs() <= 3,
+                "{r} {g} {b}"
+            );
+        }
     }
 
     #[test]
