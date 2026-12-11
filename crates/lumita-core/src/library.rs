@@ -23,6 +23,10 @@ pub const THUMB: u32 = 384;
 /// Index format: raise to re-index everything (new metadata, new thumbnail size).
 // 2: thumbnails 384 px on the shorter side (were 256 px on the longer side).
 const INDEX_VERSION: i64 = 2;
+/// Decoder fixes: raise to give files whose thumbnail could not be made another try, once.
+/// Kept in the database's `user_version`.
+// 1: embedded color profiles that Windows rejects no longer stop a decode.
+const DECODER_REVISION: i64 = 1;
 /// Removed files stay in the index this long (design §6.5).
 const KEEP_REMOVED: i64 = 30 * 24 * 3600;
 /// Pack numbers of this index version start here (older versions' packs are deleted once
@@ -664,6 +668,7 @@ impl Indexer {
                     }
                     self.purge();
                     self.verify_thumbs();
+                    self.retry_unthumbed();
                     self.scan();
                     dirty = true;
                 }
@@ -1191,6 +1196,33 @@ impl Indexer {
         }
     }
 
+    /// Files whose thumbnail could not be made are indexed again once after a decoder fix
+    /// (`DECODER_REVISION` newer than the one this library has seen). Otherwise they keep
+    /// their failed state, so a broken file is not retried on every launch.
+    fn retry_unthumbed(&mut self) {
+        let seen: i64 = self
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if seen >= DECODER_REVISION {
+            return;
+        }
+        let retried = self
+            .db
+            .execute(
+                "UPDATE assets SET indexed = 0
+                 WHERE thumb_pack IS NULL AND indexed > 0 AND removed IS NULL",
+                [],
+            )
+            .unwrap_or(0);
+        let _ = self
+            .db
+            .execute_batch(&format!("PRAGMA user_version = {DECODER_REVISION}"));
+        if retried > 0 {
+            (self.wake)();
+        }
+    }
+
     /// Drop these assets' thumbnails and index them again.
     fn forget_thumbs(&mut self, ids: &[i64]) {
         let Ok(tx) = self.db.transaction() else {
@@ -1564,6 +1596,48 @@ mod tests {
         lib.rescan();
         wait_for(&lib, |l| l.tiles(&Collection::All).len() == 1);
         drop(lib);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decoder_fix_retries_files_without_a_thumbnail_once() {
+        let root = temp("retry");
+        let src = root.join("Photos");
+        std::fs::create_dir_all(&src).unwrap();
+        let codec = lumita_media::Codec::new().unwrap();
+        photo(&codec, &src.join("a.png"), 90);
+        let data = root.join("data");
+        let lib = Library::open(&data, || {}).unwrap();
+        lib.set_sources(vec![src.clone()]);
+        wait_for(&lib, |l| {
+            l.tiles(&Collection::All)
+                .first()
+                .is_some_and(|t| t.thumb.is_some())
+        });
+        drop(lib);
+
+        // As an older Lumita left it: indexed, but its decoder could not make the thumbnail.
+        {
+            let db = rusqlite::Connection::open(data.join("library.db")).unwrap();
+            db.execute_batch(
+                "UPDATE assets SET thumb_pack = NULL, thumb_off = NULL, thumb_len = NULL;
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        }
+        // The launch check (opening the library rescans) makes it again.
+        let lib = Library::open(&data, || {}).unwrap();
+        wait_for(&lib, |l| {
+            l.tiles(&Collection::All)
+                .first()
+                .is_some_and(|t| t.thumb.is_some())
+        });
+        drop(lib);
+        let v: i64 = rusqlite::Connection::open(data.join("library.db"))
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, DECODER_REVISION);
         let _ = std::fs::remove_dir_all(&root);
     }
 

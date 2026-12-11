@@ -15,6 +15,7 @@ pub mod player;
 pub mod raw;
 pub mod rotate;
 pub mod shell;
+pub mod sniff;
 pub mod tiles;
 pub mod video;
 

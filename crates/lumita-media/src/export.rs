@@ -58,17 +58,10 @@ pub struct Source {
     meta: Carried,
 }
 
-fn is_heif(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        ["heic", "heif", "hif"]
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(e))
-    })
-}
-
 /// Read and decode the original at `path` (seconds for a large HEIC; run it off the UI thread).
+/// The format is judged by content, so a JPEG saved as .HEIC loads as the JPEG it is.
 pub fn load(codec: &Codec, path: &Path) -> Result<Source, String> {
-    if is_heif(path) {
+    if crate::sniff::kind(path) == crate::sniff::Kind::Heif {
         let f = crate::heif::HeifFile::open(path)?;
         let image = f.decode()?;
         return Ok(Source {

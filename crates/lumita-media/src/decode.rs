@@ -173,15 +173,12 @@ impl Codec {
 
     /// Read the header: size, orientation, format. Fast; no pixels are decoded.
     pub fn open(&self, path: &Path) -> Result<Photo> {
-        let heic = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-            ["heic", "heif", "hif"]
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(e))
-        });
-        if heic {
+        // By content, not name: a JPEG saved as .HEIC opens as the JPEG it is (sniff.rs).
+        let kind = crate::sniff::kind(path);
+        if kind == crate::sniff::Kind::Heif {
             return self.open_heif(path);
         }
-        if crate::raw::is_raw(path) {
+        if kind == crate::sniff::Kind::Other && crate::raw::is_raw(path) {
             return self.open_raw(path);
         }
         // Read the file into memory and decode from there, so Lumita never holds the file open:
@@ -667,20 +664,41 @@ impl Codec {
     }
 
     /// Color-convert pixels of photo `p` (if needed) and copy them out as premultiplied BGRA.
+    ///
+    /// A color profile never stops a photo from showing. Windows' color engine is stricter than
+    /// most apps: it rejects some embedded profiles that browsers and Apple's apps accept, such as
+    /// the compact sRGB profile some Apple apps write (a version 2 header with version 4 'mluc'
+    /// and 'para' tags). Such a photo is shown as sRGB; if even that conversion fails (a broken
+    /// display profile), the pixels are shown unconverted.
     fn finish(&self, src: &IWICBitmapSource, p: Option<&Photo>) -> Result<Image> {
         let source_profile = p.and_then(|p| p.profile.as_ref());
         if source_profile.is_none() && self.display.is_none() {
             return self.to_image(src); // sRGB on sRGB: nothing to convert
         }
+        let to = match &self.display {
+            Some(c) => c.clone(),
+            None => color::srgb(&self.f)?,
+        };
+        if let Some(from) = source_profile
+            && let Ok(img) = self.convert(src, from, &to)
+        {
+            return Ok(img);
+        }
+        // No embedded profile, or Windows rejected it: treat the photo as sRGB.
+        match self.convert(src, &color::srgb(&self.f)?, &to) {
+            Ok(img) => Ok(img),
+            Err(_) => self.to_image(src),
+        }
+    }
+
+    /// Convert `src` from one color profile to another and copy it out.
+    fn convert(
+        &self,
+        src: &IWICBitmapSource,
+        from: &IWICColorContext,
+        to: &IWICColorContext,
+    ) -> Result<Image> {
         unsafe {
-            let from = match source_profile {
-                Some(c) => c.clone(),
-                None => color::srgb(&self.f)?,
-            };
-            let to = match &self.display {
-                Some(c) => c.clone(),
-                None => color::srgb(&self.f)?,
-            };
             let bgra = self.f.CreateFormatConverter()?;
             bgra.Initialize(
                 src,
@@ -691,7 +709,7 @@ impl Codec {
                 WICBitmapPaletteTypeCustom,
             )?;
             let t = self.f.CreateColorTransformer()?;
-            t.Initialize(&bgra, &from, &to, &GUID_WICPixelFormat32bppBGRA)?;
+            t.Initialize(&bgra, from, to, &GUID_WICPixelFormat32bppBGRA)?;
             self.to_image(&t.cast()?)
         }
     }
@@ -921,6 +939,22 @@ pub(crate) mod tests {
             && (r as i32 - rgb[0] as i32).abs() <= tol
             && (g as i32 - rgb[1] as i32).abs() <= tol
             && (b as i32 - rgb[2] as i32).abs() <= tol
+    }
+
+    #[test]
+    fn jpeg_saved_as_heic_opens_rotates_and_edits_as_jpeg() {
+        let d = TempDir::new("renamed");
+        let jpg = d.0.join("a.jpg");
+        write_test_photo(&jpg, 64, 48, 1, false);
+        let heic = d.0.join("IMG_9992.HEIC");
+        std::fs::rename(&jpg, &heic).unwrap();
+        // No heif.dll needed: the content is a JPEG.
+        let c = Codec::new().unwrap();
+        let p = c.open(&heic).unwrap();
+        assert_eq!((p.width, p.height), (64, 48));
+        assert!(c.decode_scaled(&p, 32, 24).is_ok());
+        assert!(crate::export::load(&c, &heic).is_ok());
+        assert!(crate::rotate::can_rotate(&heic));
     }
 
     #[test]
