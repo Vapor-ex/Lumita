@@ -9,8 +9,8 @@ publish.workspace = true
 
 [dependencies]
 lumita-media = { path = "../lumita-media" }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
-windows-core = "0.62"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+windows-core = "0.101"
 
 [dependencies.windows]
 workspace = true
