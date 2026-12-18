@@ -11,8 +11,8 @@ publish.workspace = true
 lumita-core = { path = "../lumita-core" }
 lumita-media = { path = "../lumita-media" }
 lumita-render = { path = "../lumita-render" }
-windows-collections = "0.3.2"
-windows-future = "0.3.2"
+windows-collections = "0.101.0"
+windows-future = "0.101.0"
 
 [dependencies.windows]
 workspace = true
