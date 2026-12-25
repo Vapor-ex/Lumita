@@ -34,7 +34,7 @@ jobs:
           git clone -q https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
           git -C "$RUNNER_TEMP/vcpkg" checkout -q "$baseline"
           "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: .vcpkg-archives
           key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
@@ -46,12 +46,12 @@ jobs:
           & "$env:RUNNER_TEMP\vcpkg\vcpkg.exe" install --triplet x64-windows
       - name: License policy
         run: python scripts/check_native_licenses.py vcpkg_installed/x64-windows --collect licenses
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: native-licenses
           path: licenses
       # The built libraries, for local development without building FFmpeg (see docs/plan.md).
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: native-x64-windows
           path: |
@@ -62,7 +62,7 @@ jobs:
           retention-days: 30
       - name: Build logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vcpkg-logs
           path: ${{ runner.temp }}/vcpkg/buildtrees/**/*.log
